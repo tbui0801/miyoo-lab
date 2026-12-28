@@ -1,0 +1,275 @@
+/* lab.c: the engine, preloaded into every ARM program in the container.
+ *  - runs the script (/lab/script, compiled by the miyoo-lab command): buttons, waits, pictures
+ *  - gives programs a /dev/fb0 of the device's size and a /dev/input/event0 that carries the buttons
+ *  - counts pictures and sound, for the report (/lab/stats)
+ * The script's clock starts at the program's first picture. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "lab.h"
+
+#define NBTN 16
+/* UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER, as the Mini's input device numbers them */
+static const int codes[NBTN] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_SPACE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT,
+    KEY_E, KEY_T, KEY_TAB, KEY_BACKSPACE, KEY_RIGHTCTRL, KEY_ENTER, KEY_ESC, KEY_POWER };
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char *pic;                 /* the last picture, as the program made it */
+static size_t pic_room;
+static int pw, ph, ppitch, pbpp;
+static uint32_t mr, mg, mb;
+static unsigned long frames, changed, sound_bytes, sound_peak;
+static int sound_rate, sound_ch;
+static uint32_t last_sum;
+static int queue[256], qr, qw;             /* button * 2 + down */
+static int started, evfd = -1;
+static unsigned char *fbmem;
+static int fbw = 640, fbh = 480, fbfd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, evfds[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static unsigned fbyoff;
+static FILE *soundf;
+
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
+
+static void button(int b, int down)
+{
+    pthread_mutex_lock(&mu);
+    queue[qw++ & 255] = b * 2 + down;
+    pthread_mutex_unlock(&mu);
+    if (evfd >= 0) {
+        struct input_event e[2];
+        memset(e, 0, sizeof(e));
+        gettimeofday(&e[0].time, NULL); e[1].time = e[0].time;
+        e[0].type = EV_KEY; e[0].code = (unsigned short)codes[b]; e[0].value = down;
+        if (write(evfd, e, sizeof(e)) < 0) { /* nobody reads it */ }
+    }
+}
+int lab_key(int *b, int *down)
+{
+    int got = 0;
+    pthread_mutex_lock(&mu);
+    if (qr != qw) { const int v = queue[qr++ & 255]; *b = v / 2; *down = v & 1; got = 1; }
+    pthread_mutex_unlock(&mu);
+    return got;
+}
+
+/* the picture as the player sees it: the panel is mounted upside down, and the Mini's own SDL leaves turning the picture to
+ * the program (LAB_ROTATE=0: a system whose SDL turns it, as MinUI's) */
+static void shot(const char *name)
+{
+    char path[300], tmp[310];
+    const char *e = getenv("LAB_ROTATE");
+    const int turn = !(e && e[0] == '0');
+    pthread_mutex_lock(&mu);
+    const unsigned char *src = pic;
+    int w = pw, h = ph, pitch = ppitch, bpp = pbpp;
+    uint32_t r = mr, g = mg, b = mb;
+    if (!frames && fbmem) { src = fbmem + fbyoff * (size_t)fbw * 4; w = fbw; h = fbh; pitch = fbw * 4; bpp = 32; r = 0xFF0000; g = 0xFF00; b = 0xFF; }
+    if (src) {
+        snprintf(path, sizeof(path), "/lab/out/%s.ppm", name); snprintf(tmp, sizeof(tmp), "%s.new", path);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            unsigned char *row = malloc((size_t)w * 3);
+            fprintf(f, "P6\n%d %d\n255\n", w, h);
+            for (int y = 0; row && y < h; y++) {
+                const unsigned char *s = src + (size_t)pitch * (turn ? h - 1 - y : y);
+                for (int x = 0; x < w; x++) {
+                    const int sx = turn ? w - 1 - x : x;
+                    uint32_t v = 0;
+                    memcpy(&v, s + sx * (bpp / 8), bpp / 8);
+                    const uint32_t m[3] = { r, g, b };
+                    for (int c = 0; c < 3; c++) {
+                        const int sh = m[c] ? __builtin_ctz(m[c]) : 0;
+                        const uint32_t max = m[c] >> sh;
+                        row[x * 3 + c] = max ? (unsigned char)(((v & m[c]) >> sh) * 255 / max) : 0;
+                    }
+                }
+                fwrite(row, 3, w, f);
+            }
+            free(row);
+            fclose(f);
+            rename(tmp, path);
+        }
+    } else fprintf(stderr, "[lab] no picture yet for %s\n", name);
+    pthread_mutex_unlock(&mu);
+}
+
+static void stats(double t0)
+{
+    FILE *f = fopen("/lab/stats.new", "w");
+    if (!f) return;
+    fprintf(f, "{\"ms\": %.0f, \"frames\": %lu, \"changed\": %lu, \"fb0\": %d, \"width\": %d, \"height\": %d, \"bpp\": %d, "
+               "\"sound_bytes\": %lu, \"sound_peak\": %lu, \"sound_rate\": %d, \"sound_channels\": %d}\n",
+            now_ms() - t0, frames, changed, !frames && fbmem != NULL, frames ? pw : fbw, frames ? ph : fbh, frames ? pbpp : 32,
+            sound_bytes, sound_peak, sound_rate, sound_ch);
+    fclose(f);
+    rename("/lab/stats.new", "/lab/stats");
+}
+
+/* waits ms, and for n more pictures (at most 3 s for those) */
+static void wait_for(int ms, unsigned long n, double t0)
+{
+    const double end = now_ms() + ms;
+    const unsigned long f = frames;
+    static double said;
+    for (;;) {
+        const double t = now_ms();
+        if (t >= end && (frames - f >= n || t >= end + 3000 || !frames)) return;
+        if (t - said > 500) { said = t; stats(t0); }
+        nap(5);
+    }
+}
+
+static void *engine(void *arg)
+{
+    const double t0 = now_ms();
+    char line[256], a[200];
+    int n;
+    FILE *f = fopen("/lab/script", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "wait %d", &n) == 1) wait_for(n, 0, t0);
+        else if (sscanf(line, "frames %d", &n) == 1) { const unsigned long to = frames + n; const double end = now_ms() + 60000; while (frames < to && now_ms() < end) nap(5); }
+        else if (sscanf(line, "hold %d", &n) == 1) wait_for(n, 3, t0); /* a slow program must see the button down */
+        else if (sscanf(line, "down %d", &n) == 1) button(n, 1);
+        else if (sscanf(line, "up %d", &n) == 1) button(n, 0);
+        else if (sscanf(line, "shot %199s", a) == 1) shot(a);
+        else if (strncmp(line, "poweroff", 8) == 0) { stats(t0); fprintf(stderr, "[lab] SIGTERM, as at a power off\n"); kill(getpid(), SIGTERM); }
+        else if (strncmp(line, "end", 3) == 0) { stats(t0); FILE *d = fopen("/lab/done", "w"); if (d) fclose(d); fflush(NULL); kill(getpid(), SIGKILL); }
+    }
+    if (f) fclose(f);
+    for (;;) wait_for(500, 0, t0), stats(t0);
+    return NULL;
+}
+static void start(void)
+{
+    pthread_t t;
+    pthread_attr_t at;
+    if (__sync_lock_test_and_set(&started, 1)) return;
+    if (access("/lab/script", R_OK) != 0) return;
+    evfd = open("/lab/event0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    pthread_create(&t, &at, engine, NULL);
+}
+
+void lab_present(const void *px, int w, int h, int pitch, int bpp, uint32_t r, uint32_t g, uint32_t b)
+{
+    const size_t size = (size_t)pitch * h;
+    uint32_t sum = 0;
+    pthread_mutex_lock(&mu);
+    if (size > pic_room) { unsigned char *p = realloc(pic, size); if (!p) { pthread_mutex_unlock(&mu); return; } pic = p; pic_room = size; }
+    memcpy(pic, px, size);
+    pw = w; ph = h; ppitch = pitch; pbpp = bpp; mr = r; mg = g; mb = b;
+    for (size_t i = 0; i + 4 <= size; i += 236) { uint32_t v; memcpy(&v, pic + i, 4); sum = sum * 31 + v; }
+    if (!frames || sum != last_sum) changed++;
+    last_sum = sum;
+    frames++;
+    pthread_mutex_unlock(&mu);
+    start();
+}
+
+void lab_sound(const void *data, int bytes, int freq, int channels, int bits)
+{
+    const short *s = data;
+    if (bits == 16) for (int i = 0; i < bytes / 2; i++) { const unsigned long v = (unsigned long)abs(s[i]); if (v > sound_peak) sound_peak = v; }
+    sound_rate = freq; sound_ch = channels;
+    if (!soundf && sound_bytes == 0) soundf = fopen("/lab/sound.raw", "wb");
+    if (soundf && sound_bytes < 64u << 20) fwrite(data, 1, bytes, soundf);
+    sound_bytes += bytes;
+}
+
+/* ---- /dev/fb0 and /dev/input/event0 ---- */
+static int note(int *t, int fd) { if (fd >= 0) for (int i = 0; i < 8; i++) if (t[i] < 0) { t[i] = fd; break; } return fd; }
+static int has(const int *t, int fd) { for (int i = 0; i < 8; i++) if (fd >= 0 && t[i] == fd) return 1; return 0; }
+static int open_fb(void)
+{
+    const char *e = getenv("LAB_FB");
+    if (e) sscanf(e, "%dx%d", &fbw, &fbh);
+    return note(fbfd, open("/lab/fb0", O_RDWR | O_CLOEXEC));
+}
+static int device(const char *path, int flags, int *fd)
+{
+    if (strcmp(path, "/dev/fb0") == 0) { *fd = open_fb(); return 1; }
+    if (strcmp(path, "/dev/input/event0") == 0) { *fd = note(evfds, open("/lab/event0", O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)))); return 1; }
+    return 0;
+}
+#define OPEN(name) \
+int name(const char *path, int flags, ...) \
+{ \
+    static int (*real)(const char *, int, ...); \
+    int fd, mode = 0; \
+    if (!real) real = dlsym(RTLD_NEXT, #name); \
+    if (strncmp(path, "/dev/", 5) == 0 && device(path, flags, &fd)) return fd; \
+    if (flags & (O_CREAT | __O_TMPFILE)) { va_list v; va_start(v, flags); mode = va_arg(v, int); va_end(v); } \
+    return real(path, flags, mode); \
+}
+OPEN(open)
+#undef open64
+OPEN(open64)
+
+int close(int fd)
+{
+    static int (*real)(int);
+    if (!real) real = dlsym(RTLD_NEXT, "close");
+    for (int i = 0; i < 8; i++) { if (fd >= 0 && fbfd[i] == fd) fbfd[i] = -1; if (fd >= 0 && evfds[i] == fd) evfds[i] = -1; }
+    return real(fd);
+}
+
+int ioctl(int fd, unsigned long req, ...)
+{
+    static int (*real)(int, unsigned long, ...);
+    va_list v;
+    va_start(v, req);
+    void *arg = va_arg(v, void *);
+    va_end(v);
+    if (!real) real = dlsym(RTLD_NEXT, "ioctl");
+    if (has(evfds, fd)) return 0; /* EVIOCGRAB and the like */
+    if (!has(fbfd, fd)) return real(fd, req, arg);
+    if (req == FBIOGET_VSCREENINFO) {
+        struct fb_var_screeninfo *s = arg;
+        memset(s, 0, sizeof(*s));
+        s->xres = s->xres_virtual = fbw; s->yres = fbh; s->yres_virtual = fbh * 3; s->yoffset = fbyoff; s->bits_per_pixel = 32;
+        s->red.offset = 16; s->green.offset = 8; s->transp.offset = 24;
+        s->red.length = s->green.length = s->blue.length = s->transp.length = 8;
+    } else if (req == FBIOGET_FSCREENINFO) {
+        struct fb_fix_screeninfo *s = arg;
+        memset(s, 0, sizeof(*s));
+        strcpy(s->id, "lab"); s->smem_len = fbw * fbh * 4 * 3; s->line_length = fbw * 4; s->visual = FB_VISUAL_TRUECOLOR;
+    } else if (req == FBIOPAN_DISPLAY || req == FBIOPUT_VSCREENINFO) {
+        const unsigned y = ((struct fb_var_screeninfo *)arg)->yoffset;
+        if (y <= (unsigned)fbh * 2) fbyoff = y;
+    }
+    return 0;
+}
+static void *map(void *p, int fd)
+{
+    if (p != MAP_FAILED && has(fbfd, fd)) { fbmem = p; start(); }
+    return p;
+}
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    static void *(*real)(void *, size_t, int, int, int, off_t);
+    if (!real) real = dlsym(RTLD_NEXT, "mmap");
+    return map(real(addr, len, prot, flags, fd, off), fd);
+}
+void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off64_t off)
+{
+    static void *(*real)(void *, size_t, int, int, int, off64_t);
+    if (!real) real = dlsym(RTLD_NEXT, "mmap64");
+    return map(real(addr, len, prot, flags, fd, off), fd);
+}

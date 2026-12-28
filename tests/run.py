@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""tests/run.py: the lab tests itself with a small ARM program (tests/hello.c, built into the image)."""
+import concurrent.futures, json, os, shutil, struct, subprocess, sys, tempfile, zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LAB = os.path.join(os.path.dirname(HERE), 'miyoo-lab')
+T = tempfile.mkdtemp(prefix='test-', dir=os.path.dirname(HERE))  # in the repository's folder, which Docker can see
+
+
+def pixels(path):
+    d = open(path, 'rb').read()
+    i, z, w, h = 8, b'', 0, 0
+    while i < len(d):
+        n, t = struct.unpack('>I4s', d[i:i + 8])
+        if t == b'IHDR':
+            w, h = struct.unpack('>II', d[i + 8:i + 16])
+        if t == b'IDAT':
+            z += d[i + 8:i + 8 + n]
+        i += 12 + n
+    raw = zlib.decompress(z)
+    return w, h, lambda x, y: tuple(raw[y * (w * 3 + 1) + 1 + x * 3:][:3])
+
+
+def square(p):  # the moving square: its left edge and top, and its colour
+    w, h, at = p
+    for y in range(0, h, 4):
+        for x in range(0, w, 4):
+            if at(x, y) in ((255, 255, 255), (0, 255, 0)):
+                return x, y, at(x, y)
+
+
+def app(name, arg='', launch=None):
+    d = os.path.join(T, name)
+    os.makedirs(d)
+    shutil.copy(os.path.join(T, 'hello'), d)
+    open(d + '/launch.sh', 'w').write(launch or '#!/bin/sh\ncd "$(dirname "$0")"\nunset LD_PRELOAD\nexport SDL_VIDEODRIVER=mmiyoo SDL_AUDIODRIVER=dsp\nmkdir -p data\necho "model $(cat /tmp/deviceModel)"\nexec ./hello %s\n' % arg)
+    return d
+
+
+def run(name, folder, script, *more):
+    s = os.path.join(T, name + '.txt')
+    open(s, 'w').write(script)
+    out = os.path.join(T, 'out-' + name)
+    r = subprocess.run([sys.executable, LAB, 'run', folder, '--script', s, '--out', out, '--time', '40', *more], capture_output=True, text=True)
+    reps = {}
+    if os.path.isdir(out):
+        for d in os.listdir(out):
+            if os.path.exists(os.path.join(out, d, 'report.json')):
+                reps[d] = json.load(open(os.path.join(out, d, 'report.json')))
+    return r, out, reps
+
+
+def t_buttons():
+    r, out, reps = run('buttons', app('buttons'), 'wait 500ms\nshot start\nhold RIGHT 500ms\nshot right\npress A\nwait 300ms\nshot green\nrelease A\nwait 300ms\nshot white\n')
+    p = {n: pixels('%s/mini-plus/%s.png' % (out, n)) for n in ('start', 'right', 'green', 'white')}
+    s = {n: square(v) for n, v in p.items()}
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert p['start'][:2] == (640, 480) and p['start'][2](5, 5) == (255, 0, 0), 'the picture is not the right way up'
+    assert s['right'][0] > s['start'][0] + 20 and s['right'][1] == s['start'][1], s
+    assert s['green'][2] == (0, 255, 0) and s['white'][2] == (255, 255, 255), s
+    st = reps['mini-plus']['stats']
+    assert st['sound_rate'] == 48000 and st['sound_peak'] == 8000, st
+    assert os.path.getsize(out + '/mini-plus/sound.wav') > 100000
+    assert 'model 354' in open(out + '/mini-plus/log.txt').read()
+
+
+def t_flip():
+    f = app('flip')
+    open(f + '/full_resolution', 'w').close()
+    r, out, reps = run('flip', f, 'wait 500ms\nshot a\n', '--device', 'mini,mini-flip')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert pixels(out + '/mini/a.png')[:2] == (640, 480) and pixels(out + '/mini-flip/a.png')[:2] == (752, 560)
+
+
+def t_crash():
+    r, out, reps = run('crash', app('crash', 'crash'), 'wait 500ms\ntap B\nwait 2s\nshot never\n')
+    assert r.returncode == 1 and 'SIGSEGV' in r.stdout and 'never' in r.stdout, r.stdout + r.stderr
+
+
+def t_poweroff():
+    r, out, reps = run('poweroff', app('poweroff'), 'wait 500ms\npoweroff\n')
+    assert r.returncode == 0 and 'code 0' in r.stdout, r.stdout + r.stderr
+    assert 'saved and quit' in open(out + '/mini-plus/log.txt').read()
+
+
+def t_framebuffer():
+    r, out, reps = run('fb', app('fb', 'fb'), 'wait 500ms\nshot a\n')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert pixels(out + '/mini-plus/a.png')[2](5, 5) == (255, 0, 0)
+
+
+def t_quits():
+    r, out, reps = run('quits', app('quits', launch='#!/bin/sh\necho no game here\nexit 4\n'), 'wait 1s\n')
+    assert r.returncode == 1 and 'code 4' in r.stdout and 'never showed' in r.stdout, r.stdout + r.stderr
+
+
+def t_untouched():
+    f = app('untouched')
+    before = sorted(os.listdir(f))
+    r, out, reps = run('untouched', f, 'wait 300ms\n', '--keep')
+    assert r.returncode == 0 and sorted(os.listdir(f)) == before, 'the port itself was changed'
+    assert os.path.isdir(out + '/mini-plus/app/data')
+
+
+def t_bad_scripts():
+    for bad, say in (('tap Q\n', 'no button'), ('wait 5\n', 'not a time'), ('repeat 2\ntap A\n', 'without its end'), ('shot a\nshot a\n', 'one name'), ('jump\n', 'do not understand')):
+        r, out, reps = run('bad', T, bad)
+        assert r.returncode == 1 and say in r.stderr, (bad, r.stderr)
+
+
+try:
+    b = subprocess.run('docker run --rm --entrypoint cat miyoo-lab /opt/lab/hello', shell=True, capture_output=True)
+    if b.returncode:
+        sys.exit('no image: miyoo-lab build\n' + b.stderr.decode())
+    open(T + '/hello', 'wb').write(b.stdout)
+    os.chmod(T + '/hello', 0o755)
+    tests = {k[2:]: v for k, v in list(globals().items()) if k.startswith('t_')}
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for n, j in {n: pool.submit(f) for n, f in tests.items()}.items():
+            try:
+                j.result()
+                print('ok    ' + n)
+            except Exception as e:
+                bad += 1
+                print('FAIL  %s: %s: %s' % (n, type(e).__name__, str(e)[:1500]))
+    print('%d of %d passed' % (len(tests) - bad, len(tests)))
+finally:
+    shutil.rmtree(T, ignore_errors=True)
+sys.exit(1 if bad else 0)

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""miyoo-lab: run a Miyoo Mini port in a container, press its buttons from a script, take pictures.
+
+  miyoo-lab run <port> [--device mini-plus] [--script file] [options]
+  miyoo-lab devices
+
+<port> is a release zip, a folder with the card's layout (App/<Name>/launch.sh in it), or the app's own folder.
+"""
+import argparse, concurrent.futures, json, os, re, shutil, struct, subprocess, sys, tempfile, wave, zipfile, zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+IMAGE = 'miyoo-lab'
+BUTTONS = 'UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER'.split()
+
+
+def fail(text):
+    sys.exit('miyoo-lab: ' + text)
+
+
+def devices():
+    d = os.path.join(HERE, 'devices')
+    return {f[:-5]: json.load(open(os.path.join(d, f))) for f in sorted(os.listdir(d)) if f.endswith('.json')}
+
+
+# ---- scripts
+def ms(word, where):
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)(ms|s)', word)
+    if not m:
+        fail('%s: "%s" is not a time (write 500ms or 2s)' % (where, word))
+    return round(float(m[1]) * (1000 if m[2] == 's' else 1))
+
+
+def compile_script(text, name='script'):
+    """The script as the engine's plain steps (src/lab.c), and the names of its pictures."""
+    out, shots, stack = [], [], []
+
+    def buttons(word, where):
+        b = word.upper().split('+')
+        for x in b:
+            if x not in BUTTONS:
+                fail('%s: no button "%s" (%s)' % (where, x, ' '.join(BUTTONS)))
+        return [BUTTONS.index(x) for x in b]
+
+    for n, line in enumerate(text.splitlines(), 1):
+        w, where = line.split('#')[0].split(), '%s line %d' % (name, n)
+        if not w:
+            continue
+        c, a = w[0].lower(), w[1:]
+        if c == 'wait' and len(a) == 1:
+            m = re.fullmatch(r'(\d+)f', a[0])
+            out.append('frames %s' % m[1] if m else 'wait %d' % ms(a[0], where))
+        elif c in ('tap', 'hold') and 1 <= len(a) <= 2 and (c == 'tap' or len(a) == 2):
+            b = buttons(a[0], where)
+            out += ['down %d' % x for x in b]
+            out.append('hold %d' % (ms(a[1], where) if len(a) == 2 else 80))
+            out += ['up %d' % x for x in reversed(b)]
+            out.append('hold 60')
+        elif c in ('press', 'release') and len(a) == 1:
+            out += ['%s %d' % ('down' if c == 'press' else 'up', x) for x in buttons(a[0], where)]
+        elif c == 'shot' and len(a) == 1 and re.fullmatch(r'[\w-]+', a[0]):
+            if stack:
+                fail('%s: a shot inside repeat would overwrite itself' % where)
+            shots.append(a[0])
+            out.append('shot ' + a[0])
+        elif c == 'repeat' and len(a) == 1 and a[0].isdigit():
+            stack.append((int(a[0]), out))
+            out = []
+        elif c == 'end' and not a and stack:
+            times, outer = stack.pop()
+            out = outer + out * times
+        elif c == 'poweroff' and not a:
+            out.append('poweroff')
+        else:
+            fail('%s: do not understand "%s"' % (where, line.strip()))
+    if stack:
+        fail('%s: a repeat without its end' % name)
+    if len(set(shots)) != len(shots):
+        fail('%s: two shots with one name' % name)
+    if 'poweroff' in out:
+        out.append('wait 5000')  # Onion gives a program less than this
+    return '\n'.join(out + ['end']) + '\n', shots, 'poweroff' in out
+
+
+# ---- files
+def png(ppm, path):
+    d = open(ppm, 'rb').read()
+    m = re.match(rb'P6\n(\d+) (\d+)\n255\n', d)
+    w, h, px = int(m[1]), int(m[2]), d[m.end():]
+    raw = b''.join(b'\0' + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    chunk = lambda t, b: struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+    open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+                           chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+
+
+def lay_card(port, card, app):
+    """Copies the port into card/, laid out as an SD card; gives the app's folder there. The port itself is never written."""
+    if os.path.isfile(port):
+        root = os.path.realpath(card)
+        with zipfile.ZipFile(port) as z:
+            for n in z.namelist():
+                if not os.path.realpath(os.path.join(card, n)).startswith(root + os.sep):
+                    fail('%s has a path outside the card: %s' % (port, n))
+            z.extractall(card)
+    elif os.path.exists(os.path.join(port, 'launch.sh')):
+        shutil.copytree(port, os.path.join(card, 'App', os.path.basename(os.path.realpath(port))), symlinks=True)
+    elif os.path.isdir(os.path.join(port, 'App')):
+        shutil.copytree(port, card, symlinks=True, dirs_exist_ok=True)
+    else:
+        fail('%s is not a zip, a card (App/<Name>/launch.sh) or an app folder (launch.sh)' % port)
+    apps = [a for a in sorted(os.listdir(os.path.join(card, 'App'))) if os.path.exists(os.path.join(card, 'App', a, 'launch.sh'))]
+    if app is None and len(apps) != 1:
+        fail('which app? --app ' + ' | '.join(apps))
+    if app is not None and app not in apps:
+        fail('no App/%s/launch.sh (there is: %s)' % (app, ', '.join(apps)))
+    return 'App/' + (app or apps[0])
+
+
+def run_one(args, dev_id, dev, script, shots, may_quit):
+    out = os.path.join(args.out, dev_id)
+    os.makedirs(out, exist_ok=True)
+    for n in [s + '.png' for s in shots] + ['log.txt', 'report.json', 'sound.wav']:
+        if os.path.exists(os.path.join(out, n)):
+            os.remove(os.path.join(out, n))
+    tmp = tempfile.mkdtemp(prefix='run-', dir=args.out)  # beside the results: Docker can see it there
+    try:
+        card, lab = os.path.join(tmp, 'card'), os.path.join(tmp, 'lab')
+        os.makedirs(card); os.makedirs(os.path.join(lab, 'out'))
+        app = lay_card(args.port, card, args.app)
+        for a in args.add:
+            src, _, dst = a.partition(':')
+            to = os.path.realpath(os.path.join(card, dst.lstrip('/')))
+            if not dst or not to.startswith(os.path.realpath(card) + os.sep):
+                fail('--add takes <file or folder>:<path on the card>')
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copytree(src, to, dirs_exist_ok=True) if os.path.isdir(src) else shutil.copy2(src, to)
+        json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time, 'rotate': not args.no_rotate,
+                   'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit}, open(os.path.join(lab, 'job.json'), 'w'))
+        open(os.path.join(lab, 'script'), 'w').write(script)
+        # /lab itself stays inside the container (it holds a pipe and the frame buffer); lab-host is this folder
+        cmd = ['docker', 'run', '--rm', '--init', '--network', 'none', '--cpus', '2', '-v', card + ':/mnt/SDCARD', '-v', lab + ':/lab-host',
+               '--entrypoint', 'sh', IMAGE, '-c',
+               'cp -r /lab-host/. /lab/ && python3 /opt/lab/inside.py; cp -r /lab/out /lab/log.txt /lab/report.json /lab-host/; '
+               '[ -f /lab/sound.raw ] && cp /lab/sound.raw /lab-host/; chown -R %d:%d /lab-host /mnt/SDCARD' % (os.getuid(), os.getgid())]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.time + 120)
+        rep_path = os.path.join(lab, 'report.json')
+        if not os.path.exists(rep_path):
+            fail('the container did not work:\n' + r.stderr[-2000:])
+        rep = json.load(open(rep_path))
+        got = [s for s in shots if os.path.exists(os.path.join(lab, 'out', s + '.ppm'))]
+        for s in got:
+            png(os.path.join(lab, 'out', s + '.ppm'), os.path.join(out, s + '.png'))
+        rep['pictures'] = got
+        missing = [s for s in shots if s not in got]
+        if missing:
+            rep['problems'].append('pictures not taken: ' + ', '.join(missing))
+        shutil.copy(os.path.join(lab, 'log.txt'), out)
+        st = rep['stats']
+        raw = os.path.join(lab, 'sound.raw')
+        if os.path.exists(raw) and st.get('sound_rate'):
+            with wave.open(os.path.join(out, 'sound.wav'), 'wb') as f:
+                f.setnchannels(st['sound_channels']); f.setsampwidth(2); f.setframerate(st['sound_rate'])
+                f.writeframes(open(raw, 'rb').read())
+        if args.keep:
+            dst = os.path.join(out, 'app')
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            shutil.copytree(os.path.join(card, app), dst, symlinks=True)
+        json.dump(rep, open(os.path.join(out, 'report.json'), 'w'), indent=1)
+        return rep
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def show(dev_id, rep):
+    st = rep['stats']
+    print('%s  %s (%dx%d)' % ('FAIL' if rep['problems'] else 'PASS', rep['device'], *rep['screen']))
+    print('      %s, after %s s' % (rep['ended'], rep['seconds']))
+    if st.get('frames'):
+        print('      %d pictures, %d of them different; %d-bit %dx%d' % (st['frames'], st['changed'], st['bpp'], st['width'], st['height']))
+    elif st.get('fb0'):
+        print('      draws straight to /dev/fb0')
+    if st.get('sound_rate'):
+        print('      sound: %d Hz, loudest %d%%' % (st['sound_rate'], round(st['sound_peak'] * 100 / 32768)))
+    for p in rep['problems']:
+        print('      problem: ' + p)
+    for n in rep['notes']:
+        print('      note: ' + n)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='miyoo-lab', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('devices', help='the devices it knows')
+    sub.add_parser('build', help='build the container image')
+    r = sub.add_parser('run', help='run a port')
+    r.add_argument('port')
+    r.add_argument('--device', default='mini-plus', help='one or more with commas, or "all" (default mini-plus)')
+    r.add_argument('--script', help='what to press (see README); without one: ten seconds and a picture')
+    r.add_argument('--app', help='App/<this>, when the card has several')
+    r.add_argument('--add', action='append', default=[], metavar='FILE:PATH', help='put a file on the card, as your ROM')
+    r.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
+    r.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
+    r.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
+    r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
+    r.add_argument('--no-rotate', action='store_true', help="the system's SDL turns the picture itself (MinUI)")
+    args = ap.parse_args()
+    known = devices()
+    if args.cmd == 'devices':
+        for k, d in known.items():
+            print('%-10s %-18s %dx%d' % (k, d['name'], *d['panel']))
+        return
+    if args.cmd == 'build':
+        sys.exit(subprocess.run(['docker', 'build', '-t', IMAGE, HERE]).returncode)
+    ids = list(known) if args.device == 'all' else args.device.split(',')
+    for i in ids:
+        if i not in known:
+            fail('no device "%s" (%s)' % (i, ', '.join(known)))
+    if not os.path.exists(args.port):
+        fail('no ' + args.port)
+    if subprocess.run(['docker', 'image', 'inspect', IMAGE], capture_output=True).returncode:
+        fail('no container image yet: miyoo-lab build')
+    text = open(args.script).read() if args.script else 'wait 10s\nshot screen\n'
+    script, shots, may_quit = compile_script(text, args.script or 'script')
+    args.out = os.path.abspath(args.out)
+    os.makedirs(args.out, exist_ok=True)
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:  # two at a time: each run uses up to two cores
+        jobs = {i: pool.submit(run_one, args, i, known[i], script, shots, may_quit) for i in ids}
+        for i, j in jobs.items():
+            rep = j.result()
+            show(i, rep)
+            bad += bool(rep['problems'])
+    print('results: ' + args.out)
+    sys.exit(1 if bad else 0)
+
+
+main()

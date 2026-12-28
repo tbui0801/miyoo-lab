@@ -1,0 +1,26 @@
+# StarCraft 64: from the title to a mission, with the port's own menu on the way.
+wait 6s
+shot first
+repeat 5
+  tap START 150ms
+  wait 3s
+end
+shot menu
+tap MENU
+wait 1s
+shot port-menu
+tap DOWN
+tap DOWN
+tap DOWN
+tap A
+wait 1s
+shot port-controls
+tap B
+wait 500ms
+tap B
+wait 1s
+repeat 8
+  tap A 150ms
+  wait 2s
+end
+shot briefing-or-mission

@@ -1,0 +1,88 @@
+"""inside.py: runs in the container. Sets up the device's files, checks the programs, starts launch.sh, writes the report."""
+import json, os, re, signal, subprocess, sys, time
+
+job = json.load(open('/lab/job.json'))
+app, dev = job['app'], job['device']
+full = os.path.exists(app + '/full_resolution') or dev['panel'] == [640, 480]
+fb = dev['panel'] if full else [640, 480]
+problems, notes = [], []
+
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, 'w').write(text)
+
+put('/tmp/deviceModel', str(dev['model']))
+if dev['panel'] != [640, 480]:
+    put('/tmp/new_res_available', '')
+put('/customer/app/MainUI', '')
+if dev['model'] == 354:
+    put('/customer/app/axp_test', '')
+with open('/lab/fb0', 'wb') as f:
+    f.truncate(fb[0] * fb[1] * 4 * 3)
+os.mkfifo('/lab/event0')
+
+# ---- the programs: 32-bit ARM, a C library no newer than the device's, their libraries there
+def is_arm(p):
+    with open(p, 'rb') as f:
+        h = f.read(20)
+    return h[:4] == b'\x7fELF' and h[4] == 1 and h[18] == 40, h[:4] == b'\x7fELF'
+have = {n for d in ('/sysroot/lib', '/sysroot/usr/lib') for n in os.listdir(d)}
+elfs = []
+for d, _, names in os.walk(app):
+    for n in names:
+        p = os.path.join(d, n)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        arm, elf = is_arm(p)
+        if elf and not arm:
+            problems.append('%s is not a 32-bit ARM program: it cannot start on a Miyoo Mini' % os.path.relpath(p, app))
+        if arm:
+            elfs.append(p)
+            have.add(n)
+for p in elfs:
+    out = subprocess.run(['arm-linux-gnueabihf-objdump', '-p', p], capture_output=True, text=True).stdout
+    vers = [tuple(map(int, v.split('.'))) for v in re.findall(r'GLIBC_([0-9.]+)', out)]
+    if vers and max(vers) > (2, 28):
+        problems.append('%s needs glibc %s; the Miyoo has 2.28' % (os.path.relpath(p, app), '.'.join(map(str, max(vers)))))
+    for lib in re.findall(r'NEEDED\s+(\S+)', out):
+        if lib not in have:
+            notes.append('%s wants %s, which is neither in the app nor in the lab' % (os.path.relpath(p, app), lib))
+
+env = dict(os.environ, LAB_FB='%dx%d' % tuple(fb), LAB_ROTATE='1' if job['rotate'] else '0', HOME='/root')
+env.update(job['env'])
+log = open('/lab/log.txt', 'wb')
+t0 = time.time()
+p = subprocess.Popen(['/bin/sh', app + '/launch.sh'], cwd=app, env=env, stdout=log, stderr=log, start_new_session=True)
+timed_out = False
+while p.poll() is None:
+    if time.time() - t0 > job['time']:
+        timed_out = True
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        break
+    time.sleep(0.05)
+rc = p.returncode
+sig = -rc if rc < 0 else rc - 128 if rc > 128 else 0
+done = os.path.exists('/lab/done')
+try:
+    st = json.load(open('/lab/stats'))
+except (OSError, ValueError):
+    st = {}
+if done:
+    how = 'ran to the end of the script'
+elif timed_out:
+    how = 'still running after %d s (stopped)' % job['time']
+    problems.append('the script did not finish in %d s; --time gives it longer' % job['time'])
+elif sig:
+    how = 'stopped by signal %d (%s)' % (sig, signal.Signals(sig).name if sig in signal.Signals._value2member_map_ else '?')
+    problems.append('it crashed: ' + how)
+else:
+    how = 'quit by itself, code %d' % rc
+    if rc:
+        problems.append('it quit with code %d' % rc)
+    elif not job['may_quit']:
+        problems.append('it quit before the script was through')
+if not st.get('frames') and not st.get('fb0'):
+    problems.append('it never showed a picture')
+json.dump({'device': dev['name'], 'screen': fb, 'ended': how, 'problems': problems, 'notes': notes, 'stats': st,
+           'seconds': round(time.time() - t0, 1)}, open('/lab/report.json', 'w'), indent=1)

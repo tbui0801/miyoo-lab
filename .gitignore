@@ -1,0 +1,10 @@
+lab-out/
+test-*/
+run-*/
+__pycache__/
+.DS_Store
+*.z64
+*.n64
+*.v64
+*.zip
+*.sav
