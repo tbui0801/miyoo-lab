@@ -102,6 +102,23 @@ def t_untouched():
     assert os.path.isdir(out + '/mini-plus/app/data')
 
 
+def t_count():
+    s = 'section idle\nwait 3s\nsection busy\npress A\nwait 3s\n'
+    r, out, reps = run('count', app('count'), s, '--count')
+    assert r.returncode == 0, r.stdout + r.stderr
+    w = reps['mini-plus']['stats']['work']
+    more = w['busy']['threads'][0] - w['idle']['threads'][0]
+    assert abs(more - 2) < 0.02 and w['idle']['pictures'] > 10, w  # hello.c: 2 million more
+    f = out + '/mini-plus/report.json'
+    same = subprocess.run([sys.executable, LAB, 'compare', f, f, '--limit', '1'], capture_output=True, text=True)
+    assert same.returncode == 0 and '+0.0%' in same.stdout, same.stdout + same.stderr
+    rep = json.load(open(f))
+    rep['stats']['work']['idle']['average'] *= 1.2
+    json.dump(rep, open(out + '/heavier.json', 'w'))
+    r = subprocess.run([sys.executable, LAB, 'compare', f, out + '/heavier.json', '--limit', '10'], capture_output=True, text=True)
+    assert r.returncode == 1 and '+20.0%' in r.stdout and r.stdout.count('HEAVIER') == 1, r.stdout + r.stderr
+
+
 def t_bad_scripts():
     for bad, say in (('tap Q\n', 'no button'), ('wait 5\n', 'not a time'), ('repeat 2\ntap A\n', 'without its end'), ('shot a\nshot a\n', 'one name'), ('jump\n', 'do not understand')):
         r, out, reps = run('bad', T, bad)

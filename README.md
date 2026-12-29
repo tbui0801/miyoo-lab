@@ -39,10 +39,26 @@ One step a line. The clock starts at the port's first picture.
 | `hold RIGHT 2s` | the same, with a time |
 | `press A`, `release A` | one half of it |
 | `shot name` | a picture |
+| `section battle` | from here on, `--count` counts under this name |
 | `repeat 5` ... `end` | again and again |
 | `poweroff` | what the system does when it shuts down: the port has 5 seconds to save and quit |
 
 Buttons: UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER. `#` starts a comment.
+
+## Did a change make it heavier?
+
+    ./miyoo-lab run old.zip --script play.txt --count --out lab-out/old
+    ./miyoo-lab run new.zip --script play.txt --count --out lab-out/new
+    ./miyoo-lab compare lab-out/old/mini-plus/report.json lab-out/new/mini-plus/report.json --limit 10
+
+`--count` counts the ARM instructions the port runs for each picture, by `section` of the script, without the lab's own
+work. `compare` shows the change, and with `--limit` fails if a section got heavier by more than that percentage.
+
+- `average` and `heavy` (19 of 20 pictures take less) add up all threads. `busiest thread` matters too: a Mini has two cores.
+- The same build twice differs by up to about 5% (StarCraft 64, also on a busy computer), so 10 is a sensible limit.
+- A port that skips pictures when it is late does more work for each one it shows. Compare runs made on the same computer.
+- This is work, not time: a Miyoo also waits for its slow memory, which is not counted.
+- It needs SDL, or a port that pans `/dev/fb0` for each picture.
 
 ## What it finds
 
@@ -55,7 +71,8 @@ Buttons: UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER. `#` sta
 
 ## What it cannot tell
 
-- **Speed.** qemu is slower than a Miyoo at some things and faster at others. Frame rates here mean nothing.
+- **Frame rate.** qemu is slower than a Miyoo at some things and faster at others. `--count` compares two builds; it does
+  not say how fast either one runs.
 - How the panel and the speaker look and sound, battery, sleep, heat, overclocking
 - Memory: a Miyoo has 128 MB, and the lab does not hold a port to that
 - The system around the port: Onion's menus, its game switcher
@@ -68,6 +85,7 @@ A port that passes here still needs a try on a real one before a release.
 - `src/sdl_video.c`, `src/sdl_audio.c`: drivers for SDL 1.2, which the image builds from source
 - `src/lab.c`: loaded into the ARM program. Runs the script, takes the pictures, stands in for `/dev/fb0` and
   `/dev/input/event0`
+- `src/count.c`: a qemu plugin, the instruction counter
 - `src/execarm.c`: loaded into the container's shell, so that starting an ARM program starts it in qemu
 - `src/inside.py`: sets up the device's files and checks the programs
 - `tests/run.py`: the lab's own tests, with a small ARM program

@@ -27,6 +27,11 @@ RUN mkdir -p /sysroot/lib /sysroot/usr/lib /sysroot/etc /sysroot/dev /native \
  && arm-linux-gnueabihf-gcc -O2 -Wall -Werror -shared -fPIC -o /sysroot/usr/lib/liblab.so lab.c -ldl -lpthread \
  && echo /usr/lib/liblab.so > /sysroot/etc/ld.so.preload \
  && gcc -O2 -Wall -shared -fPIC -o /native/execarm.so execarm.c -ldl
+# the instruction counter (--count), a qemu plugin; its header is not in Debian's qemu package
+COPY src/count.c src/lab.h ./
+RUN curl -sSfLO https://raw.githubusercontent.com/qemu/qemu/v7.2.0/include/qemu/qemu-plugin.h \
+ && echo "19f277b037d05a8bcb5069f2f81a465d177208e5903048a915c56627d4c3748e  qemu-plugin.h" | sha256sum -c - \
+ && gcc -O2 -Wall -Werror -shared -fPIC -I. -o /native/count.so count.c
 COPY tests/hello.c ./
 RUN arm-linux-gnueabihf-gcc -O2 -Wall -I/sdl/usr/include/SDL -o /native/hello hello.c -L/sdl/usr/lib -lSDL -Wl,-rpath-link,/sysroot/usr/lib
 

@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include "lab.h"
@@ -42,6 +43,13 @@ static int fbw = 640, fbh = 480, fbfd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, e
 static unsigned fbyoff;
 static FILE *soundf;
 
+/* only with --count: LAB_COUNT is set then, and the plugin listens */
+static void tell(int op, int a)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("LAB_COUNT") != NULL;
+    if (on) { const int e = errno; syscall(LAB_CALL, op, a); errno = e; }
+}
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
 
@@ -136,6 +144,7 @@ static void wait_for(int ms, unsigned long n, double t0)
 
 static void *engine(void *arg)
 {
+    tell(LAB_OFF, 0);
     const double t0 = now_ms();
     char line[256], a[200];
     int n;
@@ -144,6 +153,7 @@ static void *engine(void *arg)
         if (sscanf(line, "wait %d", &n) == 1) wait_for(n, 0, t0);
         else if (sscanf(line, "frames %d", &n) == 1) { const unsigned long to = frames + n; const double end = now_ms() + 60000; while (frames < to && now_ms() < end) nap(5); }
         else if (sscanf(line, "hold %d", &n) == 1) wait_for(n, 3, t0); /* a slow program must see the button down */
+        else if (sscanf(line, "section %d", &n) == 1) tell(LAB_SECTION, n);
         else if (sscanf(line, "down %d", &n) == 1) button(n, 1);
         else if (sscanf(line, "up %d", &n) == 1) button(n, 0);
         else if (sscanf(line, "shot %199s", a) == 1) shot(a);
@@ -171,8 +181,10 @@ void lab_present(const void *px, int w, int h, int pitch, int bpp, uint32_t r, u
 {
     const size_t size = (size_t)pitch * h;
     uint32_t sum = 0;
+    tell(LAB_OFF, 0);
     pthread_mutex_lock(&mu);
-    if (size > pic_room) { unsigned char *p = realloc(pic, size); if (!p) { pthread_mutex_unlock(&mu); return; } pic = p; pic_room = size; }
+    tell(LAB_PICTURE, 0);
+    if (size > pic_room) { unsigned char *p = realloc(pic, size); if (!p) { pthread_mutex_unlock(&mu); tell(LAB_ON, 0); return; } pic = p; pic_room = size; }
     memcpy(pic, px, size);
     pw = w; ph = h; ppitch = pitch; pbpp = bpp; mr = r; mg = g; mb = b;
     for (size_t i = 0; i + 4 <= size; i += 236) { uint32_t v; memcpy(&v, pic + i, 4); sum = sum * 31 + v; }
@@ -181,16 +193,19 @@ void lab_present(const void *px, int w, int h, int pitch, int bpp, uint32_t r, u
     frames++;
     pthread_mutex_unlock(&mu);
     start();
+    tell(LAB_ON, 0);
 }
 
 void lab_sound(const void *data, int bytes, int freq, int channels, int bits)
 {
     const short *s = data;
+    tell(LAB_OFF, 0);
     if (bits == 16) for (int i = 0; i < bytes / 2; i++) { const unsigned long v = (unsigned long)abs(s[i]); if (v > sound_peak) sound_peak = v; }
     sound_rate = freq; sound_ch = channels;
     if (!soundf && sound_bytes == 0) soundf = fopen("/lab/sound.raw", "wb");
     if (soundf && sound_bytes < 64u << 20) fwrite(data, 1, bytes, soundf);
     sound_bytes += bytes;
+    tell(LAB_ON, 0);
 }
 
 /* ---- /dev/fb0 and /dev/input/event0 ---- */
@@ -253,6 +268,7 @@ int ioctl(int fd, unsigned long req, ...)
     } else if (req == FBIOPAN_DISPLAY || req == FBIOPUT_VSCREENINFO) {
         const unsigned y = ((struct fb_var_screeninfo *)arg)->yoffset;
         if (y <= (unsigned)fbh * 2) fbyoff = y;
+        if (req == FBIOPAN_DISPLAY) { pthread_mutex_lock(&mu); tell(LAB_PICTURE, 0); pthread_mutex_unlock(&mu); }
     }
     return 0;
 }

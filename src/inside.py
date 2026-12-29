@@ -50,6 +50,8 @@ for p in elfs:
 
 env = dict(os.environ, LAB_FB='%dx%d' % tuple(fb), LAB_ROTATE='1' if job['rotate'] else '0', HOME='/root')
 env.update(job['env'])
+if job['count']:
+    env['LAB_COUNT'] = '1'
 log = open('/lab/log.txt', 'wb')
 t0 = time.time()
 p = subprocess.Popen(['/bin/sh', app + '/launch.sh'], cwd=app, env=env, stdout=log, stderr=log, start_new_session=True)
@@ -84,5 +86,29 @@ else:
         problems.append('it quit before the script was through')
 if not st.get('frames') and not st.get('fb0'):
     problems.append('it never showed a picture')
+
+def work():
+    """/lab/counts (src/count.c) by section of the script: millions of instructions a picture."""
+    names, by = ['(start)'] + job['sections'], {}
+    lines = open('/lab/counts').read().split('\n')[1:-1]  # the first picture's line is the program's start
+    for l in lines:
+        w = l.split()
+        by.setdefault(int(w[0]), []).append({int(t): int(n) for t, n in (x.split(':') for x in w[1:])})
+    out = {}
+    for k, v in sorted(by.items()):
+        each, threads = sorted(sum(p.values()) for p in v), {}
+        for p in v:
+            for t, n in p.items():
+                threads[t] = threads.get(t, 0) + n
+        m = lambda n: round(n / 1e6, 3)
+        # the average, not the middle one: a section may be half light pictures and half heavy ones
+        out[names[k]] = {'pictures': len(v), 'average': m(sum(each) / len(v)), 'heavy': m(each[min(len(v) - 1, int(len(v) * .95))]),
+                         'threads': [m(n / len(v)) for n in sorted(threads.values(), reverse=True)]}
+    return out
+if job['count']:
+    if os.path.exists('/lab/counts'):
+        st['work'] = work()
+    else:
+        problems.append('nothing counted: the port shows its pictures in a way --count does not see')
 json.dump({'device': dev['name'], 'screen': fb, 'ended': how, 'problems': problems, 'notes': notes, 'stats': st,
            'seconds': round(time.time() - t0, 1)}, open('/lab/report.json', 'w'), indent=1)

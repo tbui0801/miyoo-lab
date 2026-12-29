@@ -2,6 +2,7 @@
 """miyoo-lab: run a Miyoo Mini port in a container, press its buttons from a script, take pictures.
 
   miyoo-lab run <port> [--device mini-plus] [--script file] [options]
+  miyoo-lab compare <old report.json> <new report.json>
   miyoo-lab devices
 
 <port> is a release zip, a folder with the card's layout (App/<Name>/launch.sh in it), or the app's own folder.
@@ -31,8 +32,8 @@ def ms(word, where):
 
 
 def compile_script(text, name='script'):
-    """The script as the engine's plain steps (src/lab.c), and the names of its pictures."""
-    out, shots, stack = [], [], []
+    """The script as the engine's plain steps (src/lab.c), and the names of its pictures and sections."""
+    out, shots, stack, sections = [], [], [], []
 
     def buttons(word, where):
         b = word.upper().split('+')
@@ -62,6 +63,10 @@ def compile_script(text, name='script'):
                 fail('%s: a shot inside repeat would overwrite itself' % where)
             shots.append(a[0])
             out.append('shot ' + a[0])
+        elif c == 'section' and len(a) == 1 and re.fullmatch(r'[\w-]+', a[0]):
+            if a[0] not in sections:
+                sections.append(a[0])
+            out.append('section %d' % (sections.index(a[0]) + 1))
         elif c == 'repeat' and len(a) == 1 and a[0].isdigit():
             stack.append((int(a[0]), out))
             out = []
@@ -78,7 +83,7 @@ def compile_script(text, name='script'):
         fail('%s: two shots with one name' % name)
     if 'poweroff' in out:
         out.append('wait 5000')  # Onion gives a program less than this
-    return '\n'.join(out + ['end']) + '\n', shots, 'poweroff' in out
+    return '\n'.join(out + ['end']) + '\n', shots, 'poweroff' in out, sections
 
 
 # ---- files
@@ -115,7 +120,7 @@ def lay_card(port, card, app):
     return 'App/' + (app or apps[0])
 
 
-def run_one(args, dev_id, dev, script, shots, may_quit):
+def run_one(args, dev_id, dev, script, shots, may_quit, sections):
     out = os.path.join(args.out, dev_id)
     os.makedirs(out, exist_ok=True)
     for n in [s + '.png' for s in shots] + ['log.txt', 'report.json', 'sound.wav']:
@@ -134,7 +139,8 @@ def run_one(args, dev_id, dev, script, shots, may_quit):
             os.makedirs(os.path.dirname(to), exist_ok=True)
             shutil.copytree(src, to, dirs_exist_ok=True) if os.path.isdir(src) else shutil.copy2(src, to)
         json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time, 'rotate': not args.no_rotate,
-                   'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit}, open(os.path.join(lab, 'job.json'), 'w'))
+                   'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit,
+                   'count': args.count, 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
         open(os.path.join(lab, 'script'), 'w').write(script)
         # /lab itself stays inside the container (it holds a pipe and the frame buffer); lab-host is this folder
         cmd = ['docker', 'run', '--rm', '--init', '--network', 'none', '--cpus', '2', '-v', card + ':/mnt/SDCARD', '-v', lab + ':/lab-host',
@@ -181,10 +187,41 @@ def show(dev_id, rep):
         print('      draws straight to /dev/fb0')
     if st.get('sound_rate'):
         print('      sound: %d Hz, loudest %d%%' % (st['sound_rate'], round(st['sound_peak'] * 100 / 32768)))
+    if st.get('work'):
+        show_work(st['work'])
     for p in rep['problems']:
         print('      problem: ' + p)
     for n in rep['notes']:
         print('      note: ' + n)
+
+
+def show_work(work):
+    print('      millions of instructions a picture:   average    heavy   busiest thread   pictures')
+    for n, w in work.items():
+        print('        %-34s %8.2f %8.2f %16.2f %10d' % (n, w['average'], w['heavy'], max(w['threads'], default=0), w['pictures']))
+
+
+def compare(old, new, limit):
+    """Two reports of --count, section by section. Gives the number of sections that got heavier than the limit allows."""
+    w = []
+    for p in (old, new):
+        try:
+            w.append(json.load(open(p))['stats']['work'])
+        except (OSError, ValueError, KeyError):
+            fail('%s is not a report of a run with --count' % p)
+    a, b = [{n: s for n, s in x.items() if s['pictures'] >= 10} for x in w]  # fewer say nothing
+    bad = 0
+    print('%-26s %10s %10s %9s %9s' % ('millions a picture', 'old', 'new', 'average', 'heavy'))
+    for n in [n for n in a if n in b]:
+        d = [(b[n][k] / a[n][k] - 1) * 100 if a[n][k] else 0 for k in ('average', 'heavy')]
+        over = limit is not None and max(d) > limit
+        bad += over
+        print('%-26s %10.2f %10.2f %+8.1f%% %+8.1f%%%s' % (n, a[n]['average'], b[n]['average'], *d, '  HEAVIER' if over else ''))
+    for n in sorted(set(a) ^ set(b)):
+        print('%-26s only in the %s report (or under 10 pictures in the other)' % (n, 'old' if n in a else 'new'))
+    if not set(a) & set(b):
+        fail('the reports have no section in common')
+    return bad
 
 
 def main():
@@ -192,6 +229,10 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('devices', help='the devices it knows')
     sub.add_parser('build', help='build the container image')
+    c = sub.add_parser('compare', help='how much heavier or lighter a build got (two reports of run --count)')
+    c.add_argument('old')
+    c.add_argument('new')
+    c.add_argument('--limit', type=float, metavar='PERCENT', help='fail if a section got heavier by more than this')
     r = sub.add_parser('run', help='run a port')
     r.add_argument('port')
     r.add_argument('--device', default='mini-plus', help='one or more with commas, or "all" (default mini-plus)')
@@ -201,6 +242,7 @@ def main():
     r.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
     r.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
     r.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
+    r.add_argument('--count', action='store_true', help='count the instructions each picture takes (slower)')
     r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
     r.add_argument('--no-rotate', action='store_true', help="the system's SDL turns the picture itself (MinUI)")
     args = ap.parse_args()
@@ -209,6 +251,8 @@ def main():
         for k, d in known.items():
             print('%-10s %-18s %dx%d' % (k, d['name'], *d['panel']))
         return
+    if args.cmd == 'compare':
+        sys.exit(1 if compare(args.old, args.new, args.limit) else 0)
     if args.cmd == 'build':
         sys.exit(subprocess.run(['docker', 'build', '-t', IMAGE, HERE]).returncode)
     ids = list(known) if args.device == 'all' else args.device.split(',')
@@ -220,12 +264,12 @@ def main():
     if subprocess.run(['docker', 'image', 'inspect', IMAGE], capture_output=True).returncode:
         fail('no container image yet: miyoo-lab build')
     text = open(args.script).read() if args.script else 'wait 10s\nshot screen\n'
-    script, shots, may_quit = compile_script(text, args.script or 'script')
+    script, shots, may_quit, sections = compile_script(text, args.script or 'script')
     args.out = os.path.abspath(args.out)
     os.makedirs(args.out, exist_ok=True)
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(2) as pool:  # two at a time: each run uses up to two cores
-        jobs = {i: pool.submit(run_one, args, i, known[i], script, shots, may_quit) for i in ids}
+        jobs = {i: pool.submit(run_one, args, i, known[i], script, shots, may_quit, sections) for i in ids}
         for i, j in jobs.items():
             rep = j.result()
             show(i, rep)

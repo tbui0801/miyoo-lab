@@ -28,10 +28,12 @@ int execve(const char *path, char *const argv[], char *const envp[])
     if (access(path, X_OK) != 0) return -1; /* errno: EACCES, as on the device */
     int n = 0;
     while (argv[n]) n++;
-    char **a = calloc((size_t)n + 8, sizeof(*a));
+    char **a = calloc((size_t)n + 10, sizeof(*a));
     if (!a) return -1;
     int i = 0;
     a[i++] = "qemu-arm"; a[i++] = "-cpu"; a[i++] = "cortex-a7"; a[i++] = "-L"; a[i++] = "/sysroot";
+    for (int j = 0; envp && envp[j]; j++)
+        if (strncmp(envp[j], "LAB_COUNT=", 10) == 0) { a[i++] = "-plugin"; a[i++] = "/opt/lab/count.so"; break; }
     a[i++] = (char *)path;
     for (int j = 1; j < n; j++) a[i++] = argv[j];
     return real("/usr/bin/qemu-arm", a, envp);

@@ -11,4 +11,8 @@ void lab_present(const void *px, int w, int h, int pitch, int bpp, uint32_t r, u
 int lab_key(int *button, int *down);
 /* sound the program made */
 void lab_sound(const void *data, int bytes, int freq, int channels, int bits);
+/* to count.c, by a system call that Linux does not have: a picture ends; the thread's work is the lab's own (OFF, ON);
+ * the script's section begins */
+#define LAB_CALL 9999
+enum { LAB_PICTURE = 1, LAB_OFF, LAB_ON, LAB_SECTION };
 #endif

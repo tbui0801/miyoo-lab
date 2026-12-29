@@ -1,5 +1,5 @@
 /* hello.c: the lab's own test program. A red top left corner (upside down on the panel, as the Mini needs), a square that
- * moves with the D-pad, a tone. A held: green. "crash" / "fb" as arguments: a crash at B; the frame buffer instead of SDL. */
+ * moves with the D-pad, a tone. A held: green, and exactly 2 million instructions more a picture. "crash" / "fb" as arguments: a crash at B; the frame buffer instead of SDL. */
 #include <SDL.h>
 #include <fcntl.h>
 #include <linux/fb.h>
@@ -50,6 +50,7 @@ int main(int argc, char **argv)
         }
         const Uint8 *k = SDL_GetKeyState(NULL);
         x += (k[SDLK_RIGHT] - k[SDLK_LEFT]) * 4; y += (k[SDLK_DOWN] - k[SDLK_UP]) * 4;
+        if (k[SDLK_SPACE]) { int n = 1000000; __asm__ volatile("1: subs %0, %0, #1\n bne 1b" : "+r"(n) : : "cc"); }
         draw(s->pixels, w, h, x, y, c);
         SDL_Flip(s);
         SDL_Delay(16);

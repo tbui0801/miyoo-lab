@@ -1,6 +1,8 @@
 # StarCraft 64: from the title to a mission, with the port's own menu on the way.
+section intro
 wait 6s
 shot first
+section title
 repeat 5
   tap START 150ms
   wait 3s
@@ -19,6 +21,7 @@ tap B
 wait 500ms
 tap B
 wait 1s
+section menus-and-briefing
 repeat 8
   tap A 150ms
   wait 2s
