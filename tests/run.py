@@ -119,6 +119,34 @@ def t_count():
     assert r.returncode == 1 and '+20.0%' in r.stdout and r.stdout.count('HEAVIER') == 1, r.stdout + r.stderr
 
 
+def t_front():
+    sys.path.insert(0, os.path.dirname(HERE))
+    sys.dont_write_bytecode = True
+    import front
+    f = app('front')
+    open(f + '/full_resolution', 'w').close()
+    r, out, reps = run('front', f, 'wait 500ms\nshot idle\npress A\nwait 300ms\nshot held\nrelease A\n', '--device', 'all')
+    assert r.returncode == 0 and set(reps) == set(front.MODELS), r.stdout + r.stderr
+    for d, m in front.MODELS.items():
+        colour = {}
+        for n in ('idle', 'held'):
+            w, h, px = front.read_png('%s/%s/%s.png' % (out, d, n))
+            W, H, all_ = front.read_png('%s/%s/%s-front.png' % (out, d, n))
+            x, y = front.corner(d, w)
+            assert all(all_[((y + k) * W + x) * 3:((y + k) * W + x + w) * 3] == px[k * w * 3:(k + 1) * w * 3] for k in range(h)), d + ': the screen was changed'
+            ax, ay = [round((v + s) * front.scale(d, w)) for v, s in zip(m['face']['A'], (front.SIDE + m['round'] * 0.75, front.TOP))]
+            colour[n] = all_[(ay * W + ax) * 3:][:3]
+        assert colour['idle'] == bytes(m['colours']['A']) != colour['held'], (d, colour)
+    c = subprocess.run([sys.executable, LAB, 'front', out + '/mini-plus/held.png', '--device', 'mini-flip', '--held', 'a'], capture_output=True, text=True)
+    assert c.returncode == 0, c.stderr  # a 640x480 picture on a 752x560 screen: stretched
+    W, H, all_ = front.read_png(out + '/mini-plus/held-front.png')
+    x, y = front.corner('mini-flip', 752)
+    px = front.read_png(out + '/mini-plus/held.png')[2]
+    assert [all_[((y + b) * W + x + a) * 3:][:3] for a, b in ((0, 0), (751, 559))] == [px[:3], px[-3:]]
+    c = subprocess.run([sys.executable, LAB, 'front', out + '/mini-flip/held.png'], capture_output=True, text=True)
+    assert c.returncode == 1 and '752x560' in c.stderr, 'a picture too big for a Mini Plus'
+
+
 def t_bad_scripts():
     for bad, say in (('tap Q\n', 'no button'), ('wait 5\n', 'not a time'), ('repeat 2\ntap A\n', 'without its end'), ('shot a\nshot a\n', 'one name'), ('jump\n', 'do not understand')):
         r, out, reps = run('bad', T, bad)

@@ -3,6 +3,7 @@
 
   miyoo-lab run <port> [--device mini-plus] [--script file] [options]
   miyoo-lab compare <old report.json> <new report.json>
+  miyoo-lab front <picture.png> [--device mini-flip] [--held A+RIGHT]
   miyoo-lab devices
 
 <port> is a release zip, a folder with the card's layout (App/<Name>/launch.sh in it), or the app's own folder.
@@ -10,6 +11,10 @@
 import argparse, concurrent.futures, json, os, re, shutil, struct, subprocess, sys, tempfile, wave, zipfile, zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import front
+
 IMAGE = 'miyoo-lab'
 BUTTONS = 'UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER'.split()
 
@@ -86,6 +91,19 @@ def compile_script(text, name='script'):
     return '\n'.join(out + ['end']) + '\n', shots, 'poweroff' in out, sections
 
 
+def held_at_shots(script):
+    """The buttons that are down when each picture is taken."""
+    down, held = [], {}
+    for w in (line.split() for line in script.splitlines()):
+        if w[0] == 'down':
+            down.append(BUTTONS[int(w[1])])
+        elif w[0] == 'up' and BUTTONS[int(w[1])] in down:
+            down.remove(BUTTONS[int(w[1])])
+        elif w[0] == 'shot':
+            held[w[1]] = list(down)
+    return held
+
+
 # ---- files
 def png(ppm, path):
     d = open(ppm, 'rb').read()
@@ -123,7 +141,8 @@ def lay_card(port, card, app):
 def run_one(args, dev_id, dev, script, shots, may_quit, sections):
     out = os.path.join(args.out, dev_id)
     os.makedirs(out, exist_ok=True)
-    for n in [s + '.png' for s in shots] + ['log.txt', 'report.json', 'sound.wav']:
+    held = held_at_shots(script)
+    for n in [s + e for s in shots for e in ('.png', '-front.png')] + ['log.txt', 'report.json', 'sound.wav']:
         if os.path.exists(os.path.join(out, n)):
             os.remove(os.path.join(out, n))
     tmp = tempfile.mkdtemp(prefix='run-', dir=args.out)  # beside the results: Docker can see it there
@@ -155,6 +174,8 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
         got = [s for s in shots if os.path.exists(os.path.join(lab, 'out', s + '.ppm'))]
         for s in got:
             png(os.path.join(lab, 'out', s + '.ppm'), os.path.join(out, s + '.png'))
+            if dev_id in front.MODELS and not args.no_front:
+                open(os.path.join(out, s + '-front.png'), 'wb').write(front.framed(dev_id, dev['panel'], *front.read_ppm(os.path.join(lab, 'out', s + '.ppm')), held[s]))
         rep['pictures'] = got
         missing = [s for s in shots if s not in got]
         if missing:
@@ -233,6 +254,10 @@ def main():
     c.add_argument('old')
     c.add_argument('new')
     c.add_argument('--limit', type=float, metavar='PERCENT', help='fail if a section got heavier by more than this')
+    f = sub.add_parser('front', help='draw a Miyoo around a picture of its screen (makes <picture>-front.png)')
+    f.add_argument('--device', default='mini-plus', choices=sorted(front.MODELS), help='default mini-plus')
+    f.add_argument('picture', nargs='+')
+    f.add_argument('--held', default='', metavar='A+RIGHT', help='light these buttons up')
     r = sub.add_parser('run', help='run a port')
     r.add_argument('port')
     r.add_argument('--device', default='mini-plus', help='one or more with commas, or "all" (default mini-plus)')
@@ -244,12 +269,27 @@ def main():
     r.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
     r.add_argument('--count', action='store_true', help='count the instructions each picture takes (slower)')
     r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
+    r.add_argument('--no-front', action='store_true', help='only the screens, without the pictures of the whole console')
     r.add_argument('--no-rotate', action='store_true', help="the system's SDL turns the picture itself (MinUI)")
     args = ap.parse_args()
     known = devices()
     if args.cmd == 'devices':
         for k, d in known.items():
             print('%-10s %-18s %dx%d' % (k, d['name'], *d['panel']))
+        return
+    if args.cmd == 'front':
+        held = [b for b in args.held.upper().split('+') if b]
+        for b in held:
+            if b not in BUTTONS:
+                fail('no button "%s" (%s)' % (b, ' '.join(BUTTONS)))
+        for p in args.picture:
+            try:
+                data = front.framed(args.device, known[args.device]['panel'], *front.read_png(p), held)
+            except (OSError, ValueError) as e:
+                fail('%s: %s' % (p, e))
+            to = os.path.splitext(p)[0] + '-front.png'
+            open(to, 'wb').write(data)
+            print(to)
         return
     if args.cmd == 'compare':
         sys.exit(1 if compare(args.old, args.new, args.limit) else 0)
