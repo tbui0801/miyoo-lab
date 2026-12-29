@@ -59,12 +59,30 @@ Buttons that are held during a `shot` light up in the picture.
 
 | It can | It can't |
 |---|---|
-| Catch crashes and games that won't start | Tell you how fast the game runs |
+| Catch crashes and games that won't start | Tell you the exact speed |
 | Show the screen on each Miyoo | Check that it fits in the Miyoo's memory |
 | Record the sound | Run Onion's menus |
-| Show if an update made the game heavier | Run SDL 2 games |
+| Guess how fast it runs (`--speed`) | Run SDL 2 games |
 
 Try your game on a real Miyoo before you share it.
+
+## Make or port a game
+
+<p align="center">
+  <img src="docs/starter-2d.png" width="300" alt="Fox Run, a small platform game">
+  <img src="docs/starter-3d.png" width="300" alt="Coin Island, a small 3D game">
+</p>
+
+Two small games to start from, with a ready-made 2D and 3D engine:
+
+```
+cp -R starters/game3d MyGame
+./kit/build.sh MyGame
+./miyoo-lab run MyGame/build
+```
+
+- [The kit](kit/README.md): screen, buttons, sound, saves, 2D and 3D
+- [The porting guide](docs/PORTING.md): which engine to use, what the Miyoo can do, and the traps
 
 **Works with:** Mini, Mini V4, Mini Plus and Mini Flip.
 

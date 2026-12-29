@@ -8,3 +8,4 @@ __pycache__/
 *.v64
 *.zip
 *.sav
+build/

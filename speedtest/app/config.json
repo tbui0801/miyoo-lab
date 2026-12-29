@@ -1,0 +1,5 @@
+{
+  "label": "Speed Test",
+  "launch": "launch.sh",
+  "description": "Times this Miyoo for Miyoo Lab"
+}

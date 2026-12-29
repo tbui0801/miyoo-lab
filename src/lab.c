@@ -44,12 +44,13 @@ static unsigned fbyoff;
 static FILE *soundf;
 
 /* only with --count: LAB_COUNT is set then, and the plugin listens */
-static void tell(int op, int a)
+static void tell2(int op, unsigned a, unsigned b)
 {
     static int on = -1;
     if (on < 0) on = getenv("LAB_COUNT") != NULL;
-    if (on) { const int e = errno; syscall(LAB_CALL, op, a); errno = e; }
+    if (on) { const int e = errno; syscall(LAB_CALL, op, a, b); errno = e; }
 }
+static void tell(int op, int a) { tell2(op, (unsigned)a, 0); }
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
 
@@ -272,20 +273,20 @@ int ioctl(int fd, unsigned long req, ...)
     }
     return 0;
 }
-static void *map(void *p, int fd)
+static void *map(void *p, size_t len, int fd)
 {
-    if (p != MAP_FAILED && has(fbfd, fd)) { fbmem = p; start(); }
+    if (p != MAP_FAILED && has(fbfd, fd)) { fbmem = p; tell2(LAB_SCREEN, (unsigned)(uintptr_t)p, (unsigned)len); start(); }
     return p;
 }
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
     static void *(*real)(void *, size_t, int, int, int, off_t);
     if (!real) real = dlsym(RTLD_NEXT, "mmap");
-    return map(real(addr, len, prot, flags, fd, off), fd);
+    return map(real(addr, len, prot, flags, fd, off), len, fd);
 }
 void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off64_t off)
 {
     static void *(*real)(void *, size_t, int, int, int, off64_t);
     if (!real) real = dlsym(RTLD_NEXT, "mmap64");
-    return map(real(addr, len, prot, flags, fd, off), fd);
+    return map(real(addr, len, prot, flags, fd, off), len, fd);
 }

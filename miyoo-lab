@@ -159,7 +159,7 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
             shutil.copytree(src, to, dirs_exist_ok=True) if os.path.isdir(src) else shutil.copy2(src, to)
         json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time, 'rotate': not args.no_rotate,
                    'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit,
-                   'count': args.count, 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
+                   'count': args.count or args.speed, 'speed': args.speed, 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
         open(os.path.join(lab, 'script'), 'w').write(script)
         # /lab itself stays inside the container (it holds a pipe and the frame buffer); lab-host is this folder
         cmd = ['docker', 'run', '--rm', '--init', '--network', 'none', '--cpus', '2', '-v', card + ':/mnt/SDCARD', '-v', lab + ':/lab-host',
@@ -210,6 +210,8 @@ def show(dev_id, rep):
         print('      sound: %d Hz, loudest %d%%' % (st['sound_rate'], round(st['sound_peak'] * 100 / 32768)))
     if st.get('work'):
         show_work(st['work'])
+    if st.get('speed'):
+        show_speed(st['speed'])
     for p in rep['problems']:
         print('      problem: ' + p)
     for n in rep['notes']:
@@ -220,6 +222,14 @@ def show_work(work):
     print('      millions of instructions a picture:   average    heavy   busiest thread   pictures')
     for n, w in work.items():
         print('        %-34s %8.2f %8.2f %16.2f %10d' % (n, w['average'], w['heavy'], max(w['threads'], default=0), w['pictures']))
+
+
+def show_speed(speed):
+    print('      guessed for a Mini Plus, ms a picture:     average    heavy    worst   about')
+    for n, w in speed.items():
+        fps = min(60, 1000 / max(w['heavy_ms'], 0.1))
+        print('        %-34s %8.1f %8.1f %8.1f   %s' % (n, w['average_ms'], w['heavy_ms'], w['worst_ms'], '60 a second' if fps >= 60 else '%d a second' % fps))
+    print('      a guess: it can be a third off. Loading takes much longer on a real one: the card and the system are left out')
 
 
 def compare(old, new, limit):
@@ -268,6 +278,7 @@ def main():
     r.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
     r.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
     r.add_argument('--count', action='store_true', help='count the instructions each picture takes (slower)')
+    r.add_argument('--speed', action='store_true', help='guess how fast it would run on a Mini Plus (slower still; counts too)')
     r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
     r.add_argument('--no-front', action='store_true', help='only the screens, without the pictures of the whole console')
     r.add_argument('--no-rotate', action='store_true', help="the system's SDL turns the picture itself (MinUI)")

@@ -33,7 +33,7 @@ int execve(const char *path, char *const argv[], char *const envp[])
     int i = 0;
     a[i++] = "qemu-arm"; a[i++] = "-cpu"; a[i++] = "cortex-a7"; a[i++] = "-L"; a[i++] = "/sysroot";
     for (int j = 0; envp && envp[j]; j++)
-        if (strncmp(envp[j], "LAB_COUNT=", 10) == 0) { a[i++] = "-plugin"; a[i++] = "/opt/lab/count.so"; break; }
+        if (strncmp(envp[j], "LAB_COUNT=", 10) == 0) { a[i++] = "-plugin"; a[i++] = envp[j][10] == '2' ? "/opt/lab/count.so,speed=on" : "/opt/lab/count.so"; break; }
     a[i++] = (char *)path;
     for (int j = 1; j < n; j++) a[i++] = argv[j];
     return real("/usr/bin/qemu-arm", a, envp);

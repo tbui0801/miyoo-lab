@@ -147,6 +147,44 @@ def t_front():
     assert c.returncode == 1 and '752x560' in c.stderr, 'a picture too big for a Mini Plus'
 
 
+def starter(name, script, *more):
+    f = os.path.join(T, 'src-' + name)
+    shutil.copytree(os.path.join(os.path.dirname(HERE), 'starters', name), f, ignore=shutil.ignore_patterns('build'))
+    b = subprocess.run([os.path.join(os.path.dirname(HERE), 'kit', 'build.sh'), f, name], capture_output=True, text=True)
+    assert b.returncode == 0 and 'warning' not in b.stdout + b.stderr, b.stdout + b.stderr
+    return run(name, f + '/build', script, '--keep', *more)
+
+
+def colours(p):
+    w, h, at = p
+    return {at(x, y) for y in range(0, h, 8) for x in range(0, w, 8)}
+
+
+def t_starter_2d():
+    r, out, reps = starter('game2d', 'wait 1s\nshot start\nhold RIGHT 1s\nshot later\npoweroff\n')
+    assert r.returncode == 0 and 'code 0' in r.stdout, r.stdout + r.stderr
+    p = [pixels('%s/mini-plus/%s.png' % (out, n)) for n in ('start', 'later')]
+    assert p[0][2](5, 475) == (0x8a, 0x5a, 0x3a) or p[0][2](5, 475) == (0x6e, 0x45, 0x2b), 'no ground at the bottom: %s' % (p[0][2](5, 475),)
+    assert [p[0][2](x, 370) for x in range(0, 640, 2)] != [p[1][2](x, 370) for x in range(0, 640, 2)], 'the fox did not run'
+    assert reps['mini-plus']['stats']['sound_peak'] > 2000
+
+
+def t_starter_3d():
+    r, out, reps = starter('game3d', 'wait 1s\nshot start\nhold LEFT 700ms\nshot turned\npoweroff\n', '--device', 'mini-plus,mini')
+    assert r.returncode == 0, r.stdout + r.stderr
+    a, b = [pixels('%s/mini-plus/%s.png' % (out, n)) for n in ('start', 'turned')]
+    assert a[2](630, 40) == (0xA8, 0xD4, 0xF0), 'no sky at the top'
+    assert len(colours(a)) > 300, len(colours(a))
+    assert sum(a[2](x, 300) != b[2](x, 300) for x in range(0, 640, 4)) > 40, 'it did not turn'
+
+
+def t_starter_pixels():
+    r, out, reps = starter('pixels', 'wait 300ms\nsection rings\nwait 2s\nshot a\n', '--speed')
+    assert r.returncode == 0, r.stdout + r.stderr
+    s = reps['mini-plus']['stats']['speed']['rings']
+    assert 0.5 < s['average_ms'] < 6 and s['pictures'] > 20, s
+
+
 def t_bad_scripts():
     for bad, say in (('tap Q\n', 'no button'), ('wait 5\n', 'not a time'), ('repeat 2\ntap A\n', 'without its end'), ('shot a\nshot a\n', 'one name'), ('jump\n', 'do not understand')):
         r, out, reps = run('bad', T, bad)

@@ -57,8 +57,33 @@ work. `compare` shows the change, and with `--limit` fails if a section got heav
 - `average` and `heavy` (19 of 20 pictures take less) add up all threads. `busiest thread` matters too: a Mini has two cores.
 - The same build twice differs by up to about 5% (StarCraft 64, also on a busy computer), so 10 is a sensible limit.
 - A port that skips pictures when it is late does more work for each one it shows. Compare runs made on the same computer.
-- This is work, not time: a Miyoo also waits for its slow memory, which is not counted.
+- This is work, not time. For a time, see the next part.
 - It needs SDL, or a port that pans `/dev/fb0` for each picture.
+
+## How fast will it be?
+
+    ./miyoo-lab run MyGame.zip --script play.txt --speed
+
+`--speed` guesses how many milliseconds each picture takes on a Mini Plus, by `section` of the script. 16.7 is 60 pictures a
+second, 33 is 30. `heavy` is the one to look at; `worst` shows a stall.
+
+It follows every instruction through a model of the Mini's processor: which instructions can go together, how long results take,
+the caches, slow memory, wrongly guessed branches. The model was fitted to small checks timed on a real Mini Plus
+([speedtest/](../speedtest)). Then it had to guess four game-like ones:
+
+| ns each | Real Mini Plus | Guess |
+|---|---|---|
+| Sorting, a number | 423 | 363 |
+| Blending, a dot | 25.6 | 19.7 |
+| A small interpreter, a step | 27.1 | 31.0 |
+| 3D points | 45.2 | 45.5 |
+
+One whole game, a big one in JavaScript, was guessed at 17 ms a picture in its opening scene. The log of a real Mini Plus showed 9 to
+25 ms of game logic, plus drawing, but in other scenes, so that is only a rough agreement. **Loading is guessed far too short**: its
+longest stall was 3 seconds in the guess and 11 on the Miyoo.
+
+What it leaves out: reading the card, the system's own work (SDL 1.2's copying to the screen, sound), waiting for the other
+thread, heat. `python3 tests/speed.py` shows all the checks.
 
 ## What it finds
 
@@ -71,8 +96,7 @@ work. `compare` shows the change, and with `--limit` fails if a section got heav
 
 ## What it cannot tell
 
-- **Frame rate.** qemu is slower than a Miyoo at some things and faster at others. `--count` compares two builds; it does
-  not say how fast either one runs.
+- **The exact frame rate.** `--speed` is a guess, and only for the Mini Plus.
 - How the panel and the speaker look and sound, battery, sleep, heat, overclocking
 - Memory: a Miyoo has 128 MB, and the lab does not hold a port to that
 - The system around the port: Onion's menus, its game switcher
@@ -88,7 +112,9 @@ The container holds the Miyoo's C library version, screen size and device files.
 - `src/sdl_video.c`, `src/sdl_audio.c`: drivers for SDL 1.2, which the image builds from source
 - `src/lab.c`: loaded into the ARM program. Runs the script, takes the pictures, stands in for `/dev/fb0` and
   `/dev/input/event0`
-- `src/count.c`: a qemu plugin, the instruction counter
+- `src/count.c`, `src/speed.h`: a qemu plugin, the instruction counter and the model of the processor
+- `speedtest/`: the program that timed a real Mini Plus, and its results
+- `kit/`, `starters/`: for making games, see [the porting guide](PORTING.md)
 - `src/execarm.c`: loaded into the container's shell, so that starting an ARM program starts it in qemu
 - `src/inside.py`: sets up the device's files and checks the programs
 - `front.py`: draws the console (no photo in it)
@@ -99,3 +125,4 @@ A new device is a file in `devices/`.
 ## Tests
 
     python3 tests/run.py
+    python3 tests/speed.py

@@ -51,7 +51,7 @@ for p in elfs:
 env = dict(os.environ, LAB_FB='%dx%d' % tuple(fb), LAB_ROTATE='1' if job['rotate'] else '0', HOME='/root')
 env.update(job['env'])
 if job['count']:
-    env['LAB_COUNT'] = '1'
+    env['LAB_COUNT'] = '2' if job.get('speed') else '1'
 log = open('/lab/log.txt', 'wb')
 t0 = time.time()
 p = subprocess.Popen(['/bin/sh', app + '/launch.sh'], cwd=app, env=env, stdout=log, stderr=log, start_new_session=True)
@@ -93,21 +93,27 @@ def work():
     lines = open('/lab/counts').read().split('\n')[1:-1]  # the first picture's line is the program's start
     for l in lines:
         w = l.split()
-        by.setdefault(int(w[0]), []).append({int(t): int(n) for t, n in (x.split(':') for x in w[1:])})
-    out = {}
+        by.setdefault(int(w[0]), []).append([tuple(map(int, x.split(':'))) for x in w[1:]])
+    out, speed = {}, {}
     for k, v in sorted(by.items()):
-        each, threads = sorted(sum(p.values()) for p in v), {}
+        each, threads = sorted(sum(x[1] for x in p) for p in v), {}
         for p in v:
-            for t, n in p.items():
+            for t, n, *_ in p:
                 threads[t] = threads.get(t, 0) + n
         m = lambda n: round(n / 1e6, 3)
         # the average, not the middle one: a section may be half light pictures and half heavy ones
         out[names[k]] = {'pictures': len(v), 'average': m(sum(each) / len(v)), 'heavy': m(each[min(len(v) - 1, int(len(v) * .95))]),
                          'threads': [m(n / len(v)) for n in sorted(threads.values(), reverse=True)]}
-    return out
+        if job.get('speed'): # a picture takes at least as long as its busiest thread, and as half of all: there are two cores
+            t = sorted(max(max((x[2] for x in p if len(x) > 2), default=0), sum(x[2] for x in p if len(x) > 2) / 2) / 1e9 for p in v)
+            speed[names[k]] = {'pictures': len(v), 'average_ms': round(sum(t) / len(t), 2), 'heavy_ms': round(t[min(len(t) - 1, int(len(t) * .95))], 2),
+                               'worst_ms': round(t[-1], 2)}
+    return out, speed
 if job['count']:
     if os.path.exists('/lab/counts'):
-        st['work'] = work()
+        st['work'], speed = work()
+        if speed:
+            st['speed'] = speed
     else:
         problems.append('nothing counted: the port shows its pictures in a way --count does not see')
 json.dump({'device': dev['name'], 'screen': fb, 'ended': how, 'problems': problems, 'notes': notes, 'stats': st,
