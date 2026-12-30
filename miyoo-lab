@@ -211,6 +211,17 @@ def run_real(args):
         script, shots, may_quit, sections = compile_script(open(args.script).read() if args.script else 'wait 10s\nshot screen\n', args.script or 'script')
         if any(l in ('down 15', 'up 15') for l in script.splitlines()):
             fail('POWER is not pressed on a real Miyoo; "poweroff" ends the port the way the system does')
+        good = None
+        if args.good and os.path.exists(args.good) and not args.accept:
+            try:
+                good = json.load(open(args.good))
+                good['stats']['real_speed'], good['stats']['least_free_kb'], good['script']
+            except (ValueError, KeyError, TypeError):
+                fail('%s is not from --good' % args.good)
+            if good['script'] != script:
+                fail('%s was measured with another script; --accept measures a new one' % args.good)
+        if args.accept and not args.good:
+            fail('--accept goes with --good')
         for e in args.env:
             if not re.fullmatch(r'\w+=[^\n]{0,200}', e):
                 fail('--env takes NAME=VALUE')
@@ -218,11 +229,13 @@ def run_real(args):
     try:
         m = real.Miyoo(args.host)
         if args.what == 'setup':
-            real.setup(m)
+            with real.turn(m.host, 'setup'):
+                real.setup(m, args.stay)
         elif args.what == 'info':
             real.info(m)
         elif args.what == 'remove':
-            real.remove(m)
+            with real.turn(m.host, 'remove'):
+                real.remove(m)
         elif args.what == 'shot':
             with tempfile.NamedTemporaryFile(suffix='.ppm') as f:
                 f.write(real.screen(m)); f.flush()
@@ -239,16 +252,28 @@ def run_real(args):
                 os.makedirs(card)
                 app = lay_card(args.port, card, args.app)
                 add_files(card, args.add)
-                st, log, pics = real.run(m, os.path.join(card, app), script, args.env, args.time, args.fresh)
+                with real.turn(m.host, os.path.basename(app)):
+                    st, log, pics = real.run(m, os.path.join(card, app), script, args.env, args.time, args.fresh)
                 got = [s for s in shots if pics.get(s, b'')[:2] == b'P6']
                 for s in got:
                     with open(os.path.join(tmp, 'p.ppm'), 'wb') as f:
                         f.write(pics[s])
                     png(os.path.join(tmp, 'p.ppm'), os.path.join(out, s + '.png'))
             rep = real.report(st, sections, shots, got, may_quit, args.time)
+            if good:
+                rep['worse'] = real.against(good, rep)
+                rep['problems'] += ['slower than the good run: ' + w if not w.startswith('memory') else 'more memory than the good run: ' + w for w in rep['worse']]
             open(os.path.join(out, 'log.txt'), 'wb').write(log)
             json.dump(rep, open(os.path.join(out, 'report.json'), 'w'), indent=1)
             real.show(rep)
+            if good and not rep['worse']:
+                print('      as fast as the good run')
+            if args.good and not good:
+                if rep['problems']:
+                    print('      not kept as the good run: it had a problem')
+                else:
+                    json.dump({'script': script, 'stats': rep['stats']}, open(args.good, 'w'), indent=1)
+                    print('      kept as the good run: ' + args.good)
             print('results: ' + out)
             return 1 if rep['problems'] else 0
     except real.Problem as e:
@@ -351,6 +376,8 @@ def main():
                  ('run', 'run a port there'), ('remove', 'take Miyoo Lab, and the games it was sent, off the card')):
         w = what.add_parser(n, help=h)
         w.add_argument('--host', help='its IP address (remembered; or MIYOO_HOST)')
+        if n == 'setup':
+            w.add_argument('--stay', action=argparse.BooleanOptionalAction, help='keep the app open, and open it when the Miyoo starts: for one that only tests')
         if n == 'shot':
             w.add_argument('picture', nargs='?', default='miyoo.png')
         if n == 'run':
@@ -361,6 +388,8 @@ def main():
             w.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
             w.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
             w.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
+            w.add_argument('--good', metavar='FILE.json', help='fail if it got slower than the run in this file; the first run makes it')
+            w.add_argument('--accept', action='store_true', help='with --good: take this run as the good one from now on')
             w.add_argument('--fresh', action='store_true', help='without the saves of earlier runs')
     args = ap.parse_args()
     if args.cmd == 'real':

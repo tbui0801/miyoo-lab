@@ -1,5 +1,6 @@
 /* The Miyoo Lab app: runs on a real Miyoo and does there what src/lab.c does in the container. Built by miyoo-lab real setup.
- *   game wait                       a waiting screen, until the computer sends a job (/tmp/miyoo-lab/job) or B is pressed
+ *   game wait [stay]                a waiting screen, until the computer sends a job (/tmp/miyoo-lab/job) or B is pressed;
+ *                                   without "stay" it leaves after half an hour too
  *   game run <app> <job> <out> <s>  starts <app>/launch.sh, presses <job>/script's buttons, takes its pictures, writes <out>/stats
  *   game shot                       the screen as it is, a PPM on the standard output
  */
@@ -24,13 +25,15 @@ static const int codes[16] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_SPACE,
     KEY_E, KEY_T, KEY_TAB, KEY_BACKSPACE, KEY_RIGHTCTRL, KEY_ENTER, KEY_ESC, KEY_POWER };
 
 /* ---- the waiting screen ---- */
-static int wait_for_job(void)
+static int wait_for_job(int stay)
 {
     double since;
     if (!mi_start(320, 240)) return 1;
+    /* it may wait for weeks: no line about the speed on the card every 5 s */
+    if (!freopen("/dev/null", "w", stderr)) return 1;
     d2_target(mi_pixels(), 320, 240);
     since = mi_ms();
-    for (int t = 0; mi_frame(15) && !(mi_pressed & MI_B) && mi_ms() - since < 30 * 60e3; t++) {
+    for (int t = 0; mi_frame(15) && !(mi_pressed & MI_B) && (stay || mi_ms() - since < 30 * 60e3); t++) {
         static const char *const dots[] = { "", ".", "..", "..." };
         if (access(TMP "/job", F_OK) == 0) break;
         d2_clear(0x101820);
@@ -250,7 +253,8 @@ static int run(const char *app, const char *job, const char *out, int seconds)
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && !strcmp(argv[1], "wait")) return wait_for_job();
+    if (argc == 2 && !strcmp(argv[1], "wait")) return wait_for_job(0);
+    if (argc == 3 && !strcmp(argv[1], "wait") && !strcmp(argv[2], "stay")) return wait_for_job(1);
     if (argc == 2 && !strcmp(argv[1], "shot")) return !shot(stdout);
     if (argc == 6 && !strcmp(argv[1], "run")) return run(argv[2], argv[3], argv[4], atoi(argv[5]));
     fprintf(stderr, "game wait | game shot | game run <app> <job> <out> <seconds>\n");

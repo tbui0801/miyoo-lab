@@ -13,11 +13,24 @@ old=$(cat $gov 2>/dev/null)
 buttons=/sys/class/input/input0/poll # 0 while the script holds a button (main.c); a run that dies must not leave it so
 poll=$(cat $buttons 2>/dev/null)
 [ "$poll" = 0 ] && poll=10
-while ./game wait 2> wait.log && [ -f "$tmp/job" ]; do
+failed=0
+while :; do
+    stay=; [ -f stay ] && stay=stay # miyoo-lab real setup --stay
+    if ! ./game wait $stay 2> wait.log; then
+        failed=$((failed + 1))
+        [ -n "$stay" ] && [ $failed -lt 10 ] || break
+        sleep 3
+        continue
+    fi
+    failed=0
+    [ -f "$tmp/job" ] || break
     { read -r name; read -r seconds; } < "$tmp/job"
     case $name in ''|*/*|.*) break ;; esac
     rm -f "$tmp/stop" "$lab/out/"*
     ./game run "$lab/App/$name" "$tmp" "$lab/out" "$seconds" 2> run.log
+    # a port whose launch.sh sends the output to a log.txt of its own
+    own=$lab/App/$name/log.txt
+    [ ! -s "$lab/out/log.txt" ] && [ "$own" -nt "$tmp/job" ] && cp "$own" "$lab/out/log.txt"
     [ -n "$poll" ] && echo "$poll" > $buttons
     [ -n "$old" ] && echo "$old" > $gov 2>/dev/null
     sync

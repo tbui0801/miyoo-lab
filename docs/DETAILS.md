@@ -107,12 +107,32 @@ thread, heat. `python3 tests/speed.py` shows all the checks.
 - Buttons are pressed as if by hand, and only while a run is going. Do not press any yourself meanwhile; while
   the script holds one, the real ones are off. MENU does what
   Onion makes it do. POWER is refused; `poweroff` ends the port the way the system does, with 5 seconds to save.
-- Ctrl-C on the computer stops the run. The app leaves by itself after half an hour without work.
+- Ctrl-C on the computer stops the run. The app leaves by itself after half an hour without work, unless it was set up to stay.
+- The log is what the port prints, or its own `log.txt` when it keeps one next to `launch.sh`.
 - Taking a picture writes a megabyte to the card, which can cost a moment. Keep a `shot` out of the section you time.
 - It needs SSH as Onion has it: user `onion`, port 22. It tries Onion's own password; put yours in `MIYOO_PASSWORD`. That
   password is known to everybody, so use this at home only and turn SSH off afterwards.
 - `--host`, or `MIYOO_HOST`, says which Miyoo. The last one is kept in `~/.config/miyoo-lab`.
 - No sound is recorded. The Mini and the Mini v4 without wifi cannot do this.
+
+### A Miyoo that only tests
+
+    ./miyoo-lab real setup --stay       the app stays open, and opens again when the Miyoo restarts (--no-stay ends that)
+    ./miyoo-lab real run MyGame.zip --script play.txt --good mygame.json
+
+- **Runs take turns.** Start as many as you like, from any folder: each waits until the ones before it are done. That holds for
+  the runs of one user on one computer; two computers do not know of each other.
+- **`--good` compares.** The first run that passes is written to the file. Later ones fail when a section got more than about 5%
+  slower, its slowest second or longest wait got clearly worse, or it left 8 MB less memory free. `--accept` takes the new run
+  as the good one, after a change you meant or with a new script. Keep the file with your port.
+- The exit code is 0 for a pass and 1 for a fail, so any script or CI runner of your own can use it.
+- `--stay` adds one file, `.tmp_update/startup/miyoo-lab.sh`, which Onion runs when it starts. `real remove` takes it away. It waits
+  for the menu, then opens the app. A game that Onion was going to resume goes first.
+- A run is given up when the Miyoo restarts, or is gone from the wifi for 3 minutes. One that froze needs a hand: it has a
+  battery, so a switched plug does not restart it.
+- The computer has to stay awake. A Mac is kept awake during a run, but not with its lid closed.
+- Do not let strangers start runs: a CI runner at home that takes pull requests from a public repo runs their code there.
+- A battery that is always full ages sooner. Charge it for a part of the day, and stop using one that swells.
 
 ## What it finds
 

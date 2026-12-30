@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tests/run.py [names]: the lab tests itself with a small ARM program (tests/hello.c, built into the image)."""
-import concurrent.futures, json, os, shutil, struct, subprocess, sys, tempfile, zlib
+import concurrent.futures, json, os, shutil, struct, subprocess, sys, tempfile, time, zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 LAB = os.path.join(os.path.dirname(HERE), 'miyoo-lab')
@@ -223,9 +223,12 @@ while True:
     os.makedirs(out, exist_ok=True)
     script, how = open(tmp + '/script').read(), open(app + '/how').read()
     open(out + '/log.txt', 'w').write(open(tmp + '/env').read() + script)
+    if how == 'restart':
+        os.remove(tmp + '/job'); continue
+    time.sleep(1)
     if 'shot a' in script: open(out + '/a.ppm', 'wb').write(b'P6\\n2 1\\n255\\n' + bytes((1, 2, 3, 4, 5, 6)))
     json.dump({'how': how, 'status': 139 if how == 'quit' else -1, 'signal': 0, 'ms': 5000, 'starting_ms': 900, 'saw_pictures': 1, 'free_kb': 70000, 'least_free_kb': 50000,
-               'sections': [{'n': 1, 'pictures': 60, 'ms': 2000, 'longest_ms': 70, 'slowest_second': 28.5}]}, open(out + '/stats', 'w'))
+               'sections': [{'n': 1, 'pictures': int(open(app + '/speed').read()) * 2 if os.path.exists(app + '/speed') else 60, 'ms': 2000, 'longest_ms': 70, 'slowest_second': 28.5}]}, open(out + '/stats', 'w'))
     os.remove(tmp + '/job'); open(tmp + '/done', 'w').close()
 """)
     for n in ('ssh', 'md5sum'):
@@ -247,6 +250,56 @@ while True:
         open(there + '/save', 'w').write('mine')
         r = go('run', a, '--script', s, '--out', T + '/real-out')
         assert r.returncode == 0 and 'sending' not in r.stdout and os.path.exists(there + '/save'), 'sent again, or the save is gone: ' + r.stdout
+        # the good run: made, met, missed, accepted
+        good = ['run', a, '--script', s, '--out', T + '/real-out', '--good', T + '/good.json']
+        r = go(*good)
+        assert r.returncode == 0 and 'kept as the good run' in r.stdout, r.stdout + r.stderr
+        open(a + '/speed', 'w').write('29')
+        r = go(*good)
+        assert r.returncode == 0 and 'as fast as the good run' in r.stdout, r.stdout + r.stderr
+        open(a + '/speed', 'w').write('24')
+        r = go(*good)
+        assert r.returncode == 1 and '24.0 pictures a second, it was 30.0' in r.stdout, r.stdout + r.stderr
+        r = go(*good, '--accept')
+        assert r.returncode == 0 and json.load(open(T + '/good.json'))['stats']['real_speed']['fight']['a_second'] == 24, r.stdout + r.stderr
+        open(T + '/real2.txt', 'w').write('section fight\nwait 1s\n')
+        r = go('run', a, '--script', T + '/real2.txt', '--good', T + '/good.json')
+        assert r.returncode == 1 and 'another script' in r.stderr, r.stderr
+        # three at once take turns, and a ticket whose program is gone holds nobody up
+        q = T + '/config/miyoo-lab/queue-pretend'
+        open(q + '/' + '0' * 20 + '-999999', 'w').write('gone')
+        three = [subprocess.Popen([sys.executable, LAB, 'real', 'run', a, '--script', s, '--out', T + '/q%d' % i], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=T)
+                 for i in range(3)]
+        said = [x.communicate(timeout=60)[0] for x in three]
+        assert all(x.returncode == 0 for x in three) and sum('waiting for the Miyoo' in o for o in said) == 2, '\n'.join(said)
+        assert os.listdir(q) == ['lock'], os.listdir(q)
+        # a restart in the middle
+        open(a + '/how', 'w').write('restart')
+        r = go('run', a, '--script', s, '--out', T + '/real-out')
+        assert r.returncode == 1 and 'restarted during the run' in r.stderr, r.stdout + r.stderr
+        # opening by itself
+        r = go('setup', '--stay')
+        boot, cmd = card + '/.tmp_update/startup/miyoo-lab.sh', card + '/.tmp_update/cmd_to_run.sh'
+        assert r.returncode == 0 and os.path.exists(card + '/App/MiyooLab/stay'), r.stdout + r.stderr
+        text = open(boot).read()
+        assert '/tmp/cmd_to_run.sh' in text
+        open(boot, 'w').write(text.replace('/tmp/cmd_to_run.sh', T + '/cmd'))
+        for n, w in (('pgrep', 'exit 0'), ('killall', 'echo "$1" > "$FAKE_TMP/killed"')):
+            open(bin_ + '/' + n, 'w').write('#!/bin/sh\n' + w + '\n')
+            os.chmod(bin_ + '/' + n, 0o755)
+        open(cmd, 'w').write('a game')
+        subprocess.run(['sh', boot], check=True, env=env)
+        time.sleep(5)
+        assert not os.path.exists(T + '/cmd'), 'took the place of a game to resume'
+        os.makedirs(card + '/.tmp_update/config')
+        open(card + '/.tmp_update/config/.noAutoStart', 'w').close()
+        subprocess.run(['sh', boot], check=True, env=env)
+        time.sleep(5)
+        assert 'App/MiyooLab; chmod' in open(T + '/cmd').read() and open(tmp + '/killed').read() == 'MainUI\n'
+        assert 'opens by itself' in go('info').stdout
+        r = go('setup', '--no-stay')
+        assert r.returncode == 0 and not os.path.exists(boot) and not os.path.exists(card + '/App/MiyooLab/stay'), r.stdout + r.stderr
+        go('setup', '--stay')
         open(a + '/how', 'w').write('quit')
         r = go('run', a, '--script', s, '--out', T + '/real-out', '--fresh')
         assert r.returncode == 1 and 'SIGSEGV' in r.stdout and not os.path.exists(there + '/save'), r.stdout + r.stderr
@@ -256,7 +309,7 @@ while True:
         r = go('info')
         assert r.returncode == 0 and 'open and waiting' in r.stdout, r.stdout + r.stderr
         r = go('remove')
-        assert r.returncode == 0 and not os.path.exists(card + '/MiyooLab') and not os.path.exists(card + '/App/MiyooLab') and os.path.exists(card + '/App'), r.stdout + r.stderr
+        assert r.returncode == 0 and not os.path.exists(card + '/MiyooLab') and not os.path.exists(card + '/App/MiyooLab') and not os.path.exists(boot) and os.path.exists(card + '/App'), r.stdout + r.stderr
     finally:
         p.kill(); p.wait()
 

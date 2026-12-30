@@ -1,17 +1,25 @@
 """real.py: miyoo-lab real ...: the same runs on a real Miyoo with wifi, over SSH. Onion has the SSH server (Apps > Tweaks >
 Network). onmiyoo/ is the app that stays on the card and does the work there. Games are run from MiyooLab/ on the card, never
 from App/, so the installed ones and their saves are not touched."""
-import hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, time
+import contextlib, fcntl, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CARD, TMP = '/mnt/SDCARD', '/tmp/miyoo-lab'
 LAB = CARD + '/MiyooLab'
 AGENT = CARD + '/App/MiyooLab'
+BOOT = CARD + '/.tmp_update/startup/miyoo-lab.sh'
 CONFIG = os.path.join(os.path.expanduser(os.environ.get('XDG_CONFIG_HOME', '~/.config')), 'miyoo-lab')
+
+
+AWAY = 180  # seconds without a connection before a run is given up
 
 
 class Problem(Exception):
     pass
+
+
+class Away(Problem):
+    """No connection."""
 
 
 class Miyoo:
@@ -42,9 +50,9 @@ class Miyoo:
         try:
             r = subprocess.run(self.ssh + [command], input=data if data is not None else b'', capture_output=True, env=self.env, timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise Problem('the Miyoo stopped answering')
+            raise Away('the Miyoo stopped answering')
         if r.returncode == 255:
-            raise Problem('no connection to %s: %s\nIs it awake, on this wifi, with SSH on (Apps > Tweaks > Network)? '
+            raise Away('no connection to %s: %s\nIs it awake, on this wifi, with SSH on (Apps > Tweaks > Network)? '
                           'A password of your own goes in MIYOO_PASSWORD.' % (self.host, r.stderr.decode(errors='replace').strip()))
         if r.returncode not in ok:
             raise Problem('on the Miyoo: %s' % (r.stderr or r.stdout).decode(errors='replace').strip()[-800:])
@@ -84,6 +92,61 @@ class Miyoo:
         return self.do('[ -f %s/pid ] && kill -0 "$(cat %s/pid)" 2>/dev/null && [ ! -f %s/job ] && echo yes; true' % (TMP, TMP, TMP)).strip() == b'yes'
 
 
+@contextlib.contextmanager
+def turn(host, what):
+    """One at a time on each Miyoo, first come first served, between all the miyoo-lab commands of this computer's user. The
+    tickets keep the order; the lock, which the system frees when a program ends in any way, keeps two from going at once."""
+    d = os.path.join(CONFIG, 'queue-' + re.sub(r'[^A-Za-z0-9.-]', '_', host))
+    os.makedirs(d, exist_ok=True)
+    mine = '%020d-%d' % (time.time_ns(), os.getpid())
+    with open(os.path.join(d, mine + '.new'), 'w') as f:
+        f.write(what)
+    os.rename(f.name, os.path.join(d, mine))
+    awake = None
+    if sys.platform == 'darwin':  # a Mac that falls asleep would stretch the run
+        awake = subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    said = None
+    lock = open(os.path.join(d, 'lock'), 'w')
+    try:
+        while True:
+            ahead = [n for n in sorted(os.listdir(d)) if re.fullmatch(r'\d{20}-\d+', n) and n < mine and lives(d, n)]
+            if not ahead:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    pass
+            if ahead != said:
+                said = ahead
+                names = []
+                for n in ahead:
+                    try:
+                        names.append(open(os.path.join(d, n)).read())
+                    except OSError:
+                        pass
+                print('waiting for the Miyoo; before this one: ' + (', '.join(names) or 'another run'), flush=True)
+            time.sleep(1)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, mine))
+        lock.close()
+        if awake:
+            awake.terminate(); awake.wait()
+
+
+def lives(d, ticket):
+    try:
+        os.kill(int(ticket.split('-')[1]), 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, ticket))
+        return False
+
+
 def md5(path):
     h = hashlib.md5()
     with open(path, 'rb') as f:
@@ -92,25 +155,52 @@ def md5(path):
     return h.hexdigest()
 
 
-def setup(m):
+def setup(m, stay=None):
     r = subprocess.run([os.path.join(HERE, 'kit', 'build.sh'), os.path.join(HERE, 'onmiyoo'), 'MiyooLab'], capture_output=True, text=True)
     if r.returncode:
         raise Problem('could not build the Miyoo Lab app (is Docker running?):\n' + (r.stdout + r.stderr)[-1500:])
     app = os.path.join(HERE, 'onmiyoo', 'build', 'App', 'MiyooLab')
     shutil.copy(os.path.join(HERE, 'onmiyoo', 'launch.sh'), app)
     m.send(app, AGENT)
+    if stay:
+        # Onion runs startup/*.sh when it starts, and waits for them. This one goes on beside it until the menu is up, then does what
+        # the menu does to open an app: leaves the command and ends. So Onion's setting against resuming games does not matter.
+        m.do("""mkdir -p %s && : > %s/stay && cat > %s <<'END' && sync
+#!/bin/sh
+# Opens Miyoo Lab when the Miyoo starts. From miyoo-lab real setup --stay; --no-stay takes it away.
+app=%s
+[ -f $app/stay ] && [ -f $app/launch.sh ] || exit 0
+# a game that Onion resumes goes first
+[ -f /mnt/SDCARD/.tmp_update/cmd_to_run.sh ] && [ ! -f /mnt/SDCARD/.tmp_update/config/.noAutoStart ] && exit 0
+(
+    i=0
+    while ! pgrep MainUI > /dev/null; do
+        i=$((i + 1)); [ $i -gt 120 ] && exit 0
+        sleep 1
+    done
+    sleep 3
+    echo "cd $app; chmod a+x ./launch.sh; LD_PRELOAD=/mnt/SDCARD/miyoo/app/../lib/libpadsp.so ./launch.sh" > /tmp/cmd_to_run.sh
+    chmod a+x /tmp/cmd_to_run.sh
+    killall MainUI
+) > /dev/null 2>&1 &
+exit 0
+END""" % (os.path.dirname(BOOT), AGENT, BOOT, AGENT))
+        print('It stays open until B is pressed, and opens by itself when the Miyoo starts.')
+    elif stay is False:
+        m.do('rm -f %s %s/stay && sync' % (BOOT, AGENT))
+        print('It no longer opens by itself, and leaves after half an hour without work.')
     print('Miyoo Lab is on the card. On the Miyoo: open Apps > Miyoo Lab, and leave it there.')
 
 
 def info(m):
     t = m.do('echo "model=$(cat /tmp/deviceModel 2>/dev/null)"; echo "onion=$(cat %s/.tmp_update/onionVersion/version.txt 2>/dev/null)"; '
              'echo "memory=$(grep MemAvailable /proc/meminfo 2>/dev/null | tr -dc 0-9)"; echo "card=$(df -k %s | tail -1 | awk \'{print $4}\')"; '
-             '[ -x %s/game ] && echo app=yes; true' % (CARD, CARD, AGENT)).decode(errors='replace')
+             '[ -x %s/game ] && echo app=yes; [ -f %s/stay ] && echo stay=yes; true' % (CARD, CARD, AGENT, AGENT)).decode(errors='replace')
     v = dict(l.split('=', 1) for l in t.splitlines() if '=' in l)
     names = {'283': 'Miyoo Mini', '285': 'Miyoo Mini Flip', '354': 'Miyoo Mini Plus'}
     print('%s, Onion %s' % (names.get(v['model'], 'model ' + (v['model'] or 'unknown')), v['onion'] or 'not found'))
     print('free memory %d MB, free on the card %.1f GB' % (int(v['memory'] or 0) // 1024, int(v['card'] or 0) / 1048576))
-    print('Miyoo Lab app: ' + ('open and waiting' if m.waiting() else 'installed; open it with Apps > Miyoo Lab' if 'app' in v else 'not there yet: miyoo-lab real setup'))
+    print('Miyoo Lab app: ' + ('open and waiting' if m.waiting() else 'installed; open it with Apps > Miyoo Lab' if 'app' in v else 'not there yet: miyoo-lab real setup') + ('; opens by itself' if 'stay' in v else ''))
 
 
 def screen(m):
@@ -121,7 +211,7 @@ def screen(m):
 
 
 def remove(m):
-    m.do('rm -rf %s %s %s' % (AGENT, LAB, TMP))
+    m.do('rm -rf %s %s %s && rm -f %s' % (AGENT, LAB, TMP, BOOT))
     print('Miyoo Lab and the games it was sent are off the card.')
 
 
@@ -149,14 +239,24 @@ def run(m, app_dir, script, env, seconds, fresh, stop_check=None):
             t.addfile(i, io.BytesIO(text.encode()))
     m.do('cd %s && rm -f done stop && tar xf - && mv job.new job' % TMP, b.getvalue())
     print('running on the Miyoo ...', flush=True)
-    until = time.time() + seconds + 60
+    until, away, lost = time.time() + seconds + 60, None, 0
     try:
         while True:
-            s = m.do('[ -f %s/done ] && echo done; [ -f %s/pid ] && kill -0 "$(cat %s/pid)" 2>/dev/null && echo open; true' % (TMP, TMP, TMP)).split()
+            try:
+                s = m.do('[ -f %s/done ] && echo done; [ -f %s/job ] && echo job; [ -f %s/pid ] && kill -0 "$(cat %s/pid)" 2>/dev/null && echo open; true' % ((TMP,) * 4),
+                         timeout=30).split()
+                away = None
+            except Away:  # wifi that drops for a moment does not spoil a run; a Miyoo that restarts takes about a minute
+                away = away or time.time()
+                if time.time() - away > AWAY:
+                    raise Problem('the Miyoo went away during the run and did not come back: it froze, or its wifi did. A frozen one needs a hand')
+                time.sleep(3)
+                continue
             if b'done' in s:
                 break
-            if b'open' not in s:
-                raise Problem('the Miyoo Lab app was closed during the run')
+            lost = lost + 1 if b'open' not in s or b'job' not in s else 0
+            if lost == 3:
+                raise Problem('the Miyoo restarted during the run, or the Miyoo Lab app was closed')
             if time.time() > until:
                 raise Problem('the run did not come to an end')
             time.sleep(2)
@@ -210,6 +310,26 @@ def report(st, sections, shots, got, may_quit, seconds):
                                     'slowest_second': s['slowest_second'] if s['slowest_second'] >= 0 else None, 'longest_ms': s['longest_ms']}
     return {'device': 'a real Miyoo', 'ended': ended, 'problems': problems, 'notes': notes, 'seconds': round(st['ms'] / 1000, 1), 'pictures': got,
             'stats': {'real_speed': speed, 'starting_ms': st['starting_ms'], 'free_kb': st['free_kb'], 'least_free_kb': st['least_free_kb']}}
+
+
+def against(good, rep):
+    """What got worse since the good run, as sentences. The limits are wider than two runs of one build differ."""
+    a, b, out = good['stats'], rep['stats'], []
+    for n, old in a['real_speed'].items():
+        new = b['real_speed'].get(n)
+        if new is None:
+            out.append('%s: not measured this time' % n)
+            continue
+        if new['a_second'] < old['a_second'] * 0.95 - 0.3:
+            out.append('%s: %.1f pictures a second, it was %.1f' % (n, new['a_second'], old['a_second']))
+        x, y = old['slowest_second'], new['slowest_second']
+        if x is not None and y is not None and y < x * 0.85 - 1:
+            out.append('%s: %.1f pictures in the slowest second, it was %.1f' % (n, y, x))
+        if new['longest_ms'] > old['longest_ms'] * 1.5 + 50:
+            out.append('%s: a wait of %d ms, the longest was %d' % (n, new['longest_ms'], old['longest_ms']))
+    if a['least_free_kb'] > 0 and b['least_free_kb'] < a['least_free_kb'] - 8192:
+        out.append('memory: %d MB free at the least, it was %d' % (b['least_free_kb'] // 1024, a['least_free_kb'] // 1024))
+    return out
 
 
 def show(rep):
