@@ -16,7 +16,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 import front, real
 
-IMAGE = 'miyoo-lab'
+SLOW = 25  # with --speed a port runs up to about this many times slower than on a Miyoo
+IMAGE = os.environ.get('MIYOO_LAB_IMAGE') or 'miyoo-lab'
 BUTTONS = 'UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER'.split()
 
 
@@ -142,6 +143,7 @@ def lay_card(port, card, app):
 def run_one(args, dev_id, dev, script, shots, may_quit, sections):
     out = os.path.join(args.out, dev_id)
     os.makedirs(out, exist_ok=True)
+    slow = args.slow or (SLOW if args.speed else 1)  # the script's seconds are the port's
     held = held_at_shots(script)
     for n in [s + e for s in shots for e in ('.png', '-front.png')] + ['log.txt', 'report.json', 'sound.wav']:
         if os.path.exists(os.path.join(out, n)):
@@ -152,16 +154,16 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
         os.makedirs(card); os.makedirs(os.path.join(lab, 'out'))
         app = lay_card(args.port, card, args.app)
         add_files(card, args.add)
-        json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time, 'rotate': not args.no_rotate,
-                   'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit,
-                   'count': args.count or args.speed, 'speed': args.speed, 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
+        json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time * slow, 'rotate': not args.no_rotate,
+                   'env': dict(e.split('=', 1) for e in args.env), 'mhz': args.mhz, 'may_quit': may_quit,
+                   'count': args.count or args.speed, 'speed': args.speed, 'slow': args.slow or ('auto' if args.speed else 1), 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
         open(os.path.join(lab, 'script'), 'w').write(script)
         # /lab itself stays inside the container (it holds a pipe and the frame buffer); lab-host is this folder
         cmd = ['docker', 'run', '--rm', '--init', '--network', 'none', '--cpus', '2', '-v', card + ':/mnt/SDCARD', '-v', lab + ':/lab-host',
                '--entrypoint', 'sh', IMAGE, '-c',
-               'cp -r /lab-host/. /lab/ && python3 /opt/lab/inside.py; cp -r /lab/out /lab/log.txt /lab/report.json /lab-host/; '
+               'cp -r /lab-host/. /lab/ && python3 /opt/lab/inside.py; [ -f /lab/places ] && cp /lab/places /lab/maps /lab-host/; cp -r /lab/out /lab/log.txt /lab/report.json /lab-host/; '
                '[ -f /lab/sound.raw ] && cp /lab/sound.raw /lab-host/; chown -R %d:%d /lab-host /mnt/SDCARD' % (os.getuid(), os.getgid())]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.time + 120)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.time * slow + 120)
         rep_path = os.path.join(lab, 'report.json')
         if not os.path.exists(rep_path):
             fail('the container did not work:\n' + r.stderr[-2000:])
@@ -176,6 +178,9 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
         if missing:
             rep['problems'].append('pictures not taken: ' + ', '.join(missing))
         shutil.copy(os.path.join(lab, 'log.txt'), out)
+        for n in ('places', 'maps'):
+            if os.path.exists(os.path.join(lab, n)):
+                shutil.copy(os.path.join(lab, n), out)
         st = rep['stats']
         raw = os.path.join(lab, 'sound.raw')
         if os.path.exists(raw) and st.get('sound_rate'):
@@ -253,13 +258,15 @@ def run_real(args):
                 app = lay_card(args.port, card, args.app)
                 add_files(card, args.add)
                 with real.turn(m.host, os.path.basename(app)):
-                    st, log, pics = real.run(m, os.path.join(card, app), script, args.env, args.time, args.fresh)
+                    st, log, spots, pics = real.run(m, os.path.join(card, app), script, args.env, args.time, args.fresh)
                 got = [s for s in shots if pics.get(s, b'')[:2] == b'P6']
+                if 'MIYOO_LAB_PLACES' in os.environ:
+                    open(os.path.join(out, 'places'), 'w').write(spots)
                 for s in got:
                     with open(os.path.join(tmp, 'p.ppm'), 'wb') as f:
                         f.write(pics[s])
                     png(os.path.join(tmp, 'p.ppm'), os.path.join(out, s + '.png'))
-            rep = real.report(st, sections, shots, got, may_quit, args.time)
+            rep = real.report(st, sections, shots, got, may_quit, args.time, spots, args.port)
             if good:
                 rep['worse'] = real.against(good, rep)
                 rep['problems'] += ['slower than the good run: ' + w if not w.startswith('memory') else 'more memory than the good run: ' + w for w in rep['worse']]
@@ -296,6 +303,8 @@ def show(dev_id, rep):
         print('      draws straight to /dev/fb0')
     if st.get('sound_rate'):
         print('      sound: %d Hz, loudest %d%%' % (st['sound_rate'], round(st['sound_peak'] * 100 / 32768)))
+    if st.get('memory_mb'):
+        print('      memory: %.0f MB at the most' % st['memory_mb'])
     if st.get('work'):
         show_work(st['work'])
     if st.get('speed'):
@@ -312,11 +321,19 @@ def show_work(work):
         print('        %-34s %8.2f %8.2f %16.2f %10d' % (n, w['average'], w['heavy'], max(w['threads'], default=0), w['pictures']))
 
 
+def tight(w):
+    """Does the work take more than 85% of the time each picture has?"""
+    return w['average_ms'] * w.get('a_second', 0) > 850
+
+
 def show_speed(speed):
-    print('      guessed for a Mini Plus, ms a picture:     average    heavy    worst   about')
+    print('      guessed for a Mini Plus, ms a picture:     average    heavy    worst   heavy ones, about   showed')
     for n, w in speed.items():
         fps = min(60, 1000 / max(w['heavy_ms'], 0.1))
-        print('        %-34s %8.1f %8.1f %8.1f   %s' % (n, w['average_ms'], w['heavy_ms'], w['worst_ms'], '60 a second' if fps >= 60 else '%d a second' % fps))
+        print('        %-34s %8.1f %8.1f %8.1f   %-17s   %s' % (n, w['average_ms'], w['heavy_ms'], w['worst_ms'], '60 a second' if fps >= 60 else '%d a second' % fps,
+              '%.1f a second%s' % (w['a_second'], ', tight' if tight(w) else '') if 'a_second' in w else '-'))
+    if any(tight(w) for w in speed.values()):
+        print('      tight: the work nearly fills the time of a picture. A real one is late now and then, and may show a third fewer')
     print('      a guess: it can be a third off. Loading takes much longer on a real one: the card and the system are left out')
 
 
@@ -366,6 +383,8 @@ def main():
     r.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
     r.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
     r.add_argument('--count', action='store_true', help='count the instructions each picture takes (slower)')
+    r.add_argument('--mhz', type=int, metavar='N', help='with --speed: the processor clock, for a port that raises it (a Mini Plus has 1200)')
+    r.add_argument('--slow', type=float, metavar='N', help='let the port\'s clock go N times slower, so that it does as much for each picture as on a Miyoo (with --speed it finds N itself)')
     r.add_argument('--speed', action='store_true', help='guess how fast it would run on a Mini Plus (slower still; counts too)')
     r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
     r.add_argument('--no-front', action='store_true', help='only the screens, without the pictures of the whole console')

@@ -6,6 +6,7 @@ import json, os, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 OUT = os.path.join(ROOT, 'speedtest', 'build', 'lab')
+detail = {}
 SKIP = ('handoff', 'sleep_1ms', 'screen_flip')  # waiting, not work
 
 
@@ -29,8 +30,10 @@ def guesses(fresh=False):
     for i, (name, count) in enumerate(n.items()):
         if name in SKIP:
             continue
-        t = [int(x.split(':')[2]) for x in lines[i * 3 + 2] if x.count(':') == 2]
-        each[name] = max(t) / 1000 / count
+        t = [[int(y) for y in x.split(':')] for x in lines[i * 3 + 2] if x.count(':') > 1]
+        w = max(t, key=lambda x: x[2])
+        each[name] = w[2] / 1000 / count
+        detail[name] = {'instructions': w[1] / count, 'l2_misses': w[3] / count, 'wrong_branches': w[4] / count}
     return each
 
 
@@ -38,12 +41,16 @@ def main():
     real = json.load(open(os.path.join(ROOT, 'speedtest', 'results', 'mini-plus.json')))['checks']
     g = guesses('--fresh' in sys.argv)
     bad = 0
-    print('%-20s %12s %12s   guess / real' % ('ns each', 'real', 'guess'))
+    print('%-20s %12s %12s   g/r     instructions (real, guess)      L2 misses       wrong branches' % ('ns each', 'real', 'guess'))
     for name, v in g.items():
+        if name not in real:
+            print('%-20s %12s %12.3f' % (name, 'not yet', v))
+            continue
         r = v / real[name]['ns_each']
         off = not (1 / 1.35 < r < 1.35)
         bad += off and name.startswith('game_')
-        print('%-20s %12.3f %12.3f   %.2f%s' % (name, real[name]['ns_each'], v, r, '  <--' if off else ''))
+        pair = lambda k: '%10.4f %9.4f' % (real[name].get(k, -1), detail[name][k])
+        print('%-20s %12.3f %12.3f   %.2f %s %s %s%s' % (name, real[name]['ns_each'], v, r, pair('instructions'), pair('l2_misses'), pair('wrong_branches'), '  <--' if off else ''))
     print('the game-like checks are all within 35%' if not bad else '%d game-like checks are off by more than 35%%' % bad)
     sys.exit(1 if bad else 0)
 

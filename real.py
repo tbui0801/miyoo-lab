@@ -271,10 +271,75 @@ def run(m, app_dir, script, env, seconds, fresh, stop_check=None):
                 files[os.path.basename(i.name)] = t.extractfile(i).read()
     if 'stats' not in files:
         raise Problem('the run left no results: ' + m.do('tail -5 %s/run.log' % AGENT).decode(errors='replace'))
-    return json.loads(files['stats']), files.get('log.txt', b''), {n[:-4]: d for n, d in files.items() if n.endswith('.ppm')}
+    return json.loads(files['stats']), files.get('log.txt', b''), files.get('places', b'').decode(errors='replace'), {n[:-4]: d for n, d in files.items() if n.endswith('.ppm')}
 
 
-def report(st, sections, shots, got, may_quit, seconds):
+def yields_near(path, at, reach=96):
+    """Is there a yield, the processor's hint in a loop that waits for another thread, within so many bytes of this place in the file?"""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, at - reach) & ~3)
+            b = f.read(2 * reach + 4)
+    except OSError:
+        return False
+    return any(b[i:i + 4] == b'\x01\xf0\x20\xe3' for i in range(0, len(b) - 3, 4)) or any(b[i:i + 2] == b'\x10\xbf' for i in range(0, len(b) - 1, 2))
+
+
+def places(text, app=None):
+    """The list of where the game was, about once in a ms of processor time: by section, the waiting and the work, and the busiest spots.
+    Waiting is a call of sched_yield, and the loop around it (code within 128 bytes of where that call returns to). So is a loop with the
+    processor's own yield in it, if app, the folder with the port's files, is given. A loop that waits also
+    asks for the time over and over: in a thread that waits a lot, reading the clock (the [vdso], and what calls it) is waiting too."""
+    maps, yields, seen = [], [], []
+    for l in text.splitlines():
+        w = l.split()
+        if l.startswith('map ') and len(w) >= 7:
+            a, b = (int(x, 16) for x in w[1].split('-'))
+            maps.append((a, b, int(w[3], 16), ' '.join(w[6:])))
+        elif l.startswith('yield '):
+            yields.append((int(w[1], 16), os.path.basename(w[2])))
+        elif l.startswith('at '):
+            seen.append((int(w[1]), w[2] == '1', w[3], int(w[4], 16), int(w[5], 16), int(w[6])))
+    def where(pc):
+        for a, b, off, name in maps:
+            if a <= pc < b:
+                return os.path.basename(name), pc - a + off
+        return '?', pc
+    def in_yield(pc):
+        name, at = where(pc)
+        # when it has many places to keep, the meter only keeps which 64 bytes it was in, and not who called (onmiyoo/main.c)
+        return any(n == name and (y <= at < y + 32 or pc in rough and at < y + 32 and y < at + 64) for y, n in yields)
+    rough = {s[3] for s in seen if s[4] == 0 and s[3] % 64 == 0}
+    calls = {pc: in_yield(pc) for pc in {s[3] for s in seen}}
+    loops = {s[4] & ~1 for s in seen if calls[s[3]] and s[4]}
+    near = {pc: calls[pc] or any(-128 <= pc - l <= 128 for l in loops) for pc in calls}
+    files = {n: os.path.join(d, n) for d, _, names in os.walk(app) for n in names} if app else {}
+    for pc in calls:
+        name, at = where(pc)
+        if not near[pc] and name in files and yields_near(files[name], at):
+            near[pc] = True
+    asks = {lr & ~1 for _, _, _, pc, lr, _ in seen if where(pc)[0] == '[vdso]' and where(lr)[0].startswith('libc')}
+    clock = {pc: where(pc)[0] == '[vdso]' or (where(pc)[0].startswith('libc') and any(-128 <= pc - l <= 64 for l in asks)) for pc in calls}
+    whole, waits = {}, {}
+    for k, _, tid, pc, _, n in seen:
+        whole[k, tid] = whole.get((k, tid), 0) + n
+        waits[k, tid] = waits.get((k, tid), 0) + n * near[pc]
+    out = {}
+    for k, system, tid, pc, lr, n in seen:
+        o = out.setdefault(k, {'all': 0, 'waiting': 0, 'system': 0, 'threads': {}, 'spots': {}})
+        o['all'] += n
+        if near[pc] or (clock[pc] and waits[k, tid] > 0.05 * whole[k, tid]):
+            o['waiting'] += n
+            continue
+        o['system'] += n * system
+        o['threads'][tid] = o['threads'].get(tid, 0) + n
+        name, at = where(pc)
+        spot = '%s+0x%x%s' % (name, at & ~63, ' (system)' if system else '')
+        o['spots'][spot] = o['spots'].get(spot, 0) + n
+    return out
+
+
+def report(st, sections, shots, got, may_quit, seconds, spots='', app=None):
     """report.json, in the shape the container's runs have."""
     problems, notes, how = [], [], st['how']
     sig = st['signal'] or (st['status'] - 128 if st['status'] > 128 else 0)
@@ -301,15 +366,30 @@ def report(st, sections, shots, got, may_quit, seconds):
     missing = [s for s in shots if s not in got]
     if missing:
         problems.append('pictures not taken: ' + ', '.join(missing))
-    if not st['saw_pictures']:
-        notes.append('it does not turn screen pages, so its pictures a second cannot be told')
-    names, speed = ['(start)'] + sections, {}
-    for s in st['sections'] if st['saw_pictures'] else []:
-        if s['ms'] >= 500:
+    names, speed, work, at = ['(start)'] + sections, {}, {}, places(spots, app)
+    flips = st['saw_pictures']
+    if not flips:
+        notes.append('it does not turn screen pages: its pictures a second are how often a few dots of the screen changed, so a still picture is not counted')
+    for s in st['sections']:
+        n = s['pictures'] if flips else s.get('changes', 0)
+        if s['ms'] >= 500 and n and s.get('cpu_ms'):
+            work[names[s['n']]] = {k: round(v, d) for k, v, d in (
+                ('pictures', n, 0), ('ms', max(s['busiest_ms'], s['cpu_ms'] / 2) / n, 2), ('cpu_ms', s['cpu_ms'] / n, 2), ('instructions', s['instructions'] / n / 1e6, 3),
+                ('cycles', s['cycles'] / n / 1e6, 3), ('cycles_own', s['cycles_own'] / n / 1e6, 3), ('l2_misses', s['l2_misses'] / n, 0), ('wrong_branches', s['wrong_branches'] / n, 0))}
+            p = at.get(s['n'])
+            if p and p['all'] >= 50: # the share that was work, of the time as the system counted it
+                each, w = s['cpu_ms'] / n / p['all'], work[names[s['n']]]
+                most = max(p['threads'].values(), default=0)
+                total = sum(p['threads'].values())
+                w.update(ms=round(max(most, total / 2) * each, 2), work_ms=round(total * each, 2), waiting_ms=round(p['waiting'] * each, 2), system_ms=round(p['system'] * each, 2),
+                         spots={k: round(100 * v / total, 1) for k, v in sorted(p['spots'].items(), key=lambda x: -x[1])[:12]})
+        if not flips and s['ms'] >= 500 and n:
+            speed[names[s['n']]] = {'pictures': n, 'seconds': round(s['ms'] / 1000, 1), 'a_second': round(n * 1000 / s['ms'], 1), 'slowest_second': None, 'longest_ms': None}
+        elif flips and s['ms'] >= 500:
             speed[names[s['n']]] = {'pictures': s['pictures'], 'seconds': round(s['ms'] / 1000, 1), 'a_second': round(s['pictures'] * 1000 / s['ms'], 1),
                                     'slowest_second': s['slowest_second'] if s['slowest_second'] >= 0 else None, 'longest_ms': s['longest_ms']}
     return {'device': 'a real Miyoo', 'ended': ended, 'problems': problems, 'notes': notes, 'seconds': round(st['ms'] / 1000, 1), 'pictures': got,
-            'stats': {'real_speed': speed, 'starting_ms': st['starting_ms'], 'free_kb': st['free_kb'], 'least_free_kb': st['least_free_kb']}}
+            'stats': {'real_speed': speed, 'real_work': work, 'starting_ms': st['starting_ms'], 'free_kb': st['free_kb'], 'least_free_kb': st['least_free_kb']}}
 
 
 def against(good, rep):
@@ -325,7 +405,7 @@ def against(good, rep):
         x, y = old['slowest_second'], new['slowest_second']
         if x is not None and y is not None and y < x * 0.85 - 1:
             out.append('%s: %.1f pictures in the slowest second, it was %.1f' % (n, y, x))
-        if new['longest_ms'] > old['longest_ms'] * 1.5 + 50:
+        if None not in (new['longest_ms'], old['longest_ms']) and new['longest_ms'] > old['longest_ms'] * 1.5 + 50:
             out.append('%s: a wait of %d ms, the longest was %d' % (n, new['longest_ms'], old['longest_ms']))
     if a['least_free_kb'] > 0 and b['least_free_kb'] < a['least_free_kb'] - 8192:
         out.append('memory: %d MB free at the least, it was %d' % (b['least_free_kb'] // 1024, a['least_free_kb'] // 1024))
@@ -340,7 +420,12 @@ def show(rep):
         print('      measured:                          pictures a second   slowest second   longest wait')
         for n, w in st['real_speed'].items():
             low = '-' if w['slowest_second'] is None else '%.1f' % w['slowest_second']
-            print('        %-34s %15.1f %16s %11d ms' % (n, w['a_second'], low, w['longest_ms']))
+            print('        %-34s %15.1f %16s %14s' % (n, w['a_second'], low, '-' if w['longest_ms'] is None else '%d ms' % w['longest_ms']))
+    if st.get('real_work'):
+        print('      work a picture:                    ms    of all threads   the system\'s part   waiting, left out')
+        for n, w in st['real_work'].items():
+            if 'work_ms' in w:
+                print('        %-26s %10.1f %14.1f ms %17.1f ms %15.1f ms' % (n, w['ms'], w['work_ms'], w['system_ms'], w['waiting_ms']))
     if st['free_kb'] > 0:
         print('      memory: %d MB free before, %d MB at the least' % (st['free_kb'] // 1024, st['least_free_kb'] // 1024))
     for p in rep['problems']:

@@ -60,7 +60,7 @@ Buttons that are held during a `shot` light up in the picture.
 | It can | It can't |
 |---|---|
 | Catch crashes and games that won't start | Tell you the exact speed |
-| Show the screen on each Miyoo | Check that it fits in the Miyoo's memory |
+| Show the screen on each Miyoo, and the memory used | Show what happens when memory runs out |
 | Record the sound | Run Onion's menus |
 | Guess how fast it runs (`--speed`) | Run SDL 2 games |
 

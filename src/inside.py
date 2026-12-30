@@ -52,11 +52,37 @@ env = dict(os.environ, LAB_FB='%dx%d' % tuple(fb), LAB_ROTATE='1' if job['rotate
 env.update(job['env'])
 if job['count']:
     env['LAB_COUNT'] = '2' if job.get('speed') else '1'
+if job.get('mhz'):
+    env['LAB_MHZ'] = str(job['mhz'])
+if job.get('slow'):
+    env['LAB_SLOW'] = str(job['slow'])
 log = open('/lab/log.txt', 'wb')
 t0 = time.time()
 p = subprocess.Popen(['/bin/sh', app + '/launch.sh'], cwd=app, env=env, stdout=log, stderr=log, start_new_session=True)
 timed_out = False
+
+def memory():
+    """MB in use by the port's programs: what they wrote, not the parts of files they read (the system drops those when it needs room).
+    qemu keeps the port's own memory below 4 GB, and what qemu needs itself above."""
+    kb = 0
+    for d in os.listdir('/proc'):
+        try:
+            if not d.isdigit() or 'qemu' not in os.readlink('/proc/%s/exe' % d):
+                continue
+            low = shared = False
+            for l in open('/proc/%s/smaps' % d):
+                w = l.split()
+                if not w[0].endswith(':'):
+                    low, shared = int(w[0].split('-')[0], 16) < 1 << 32, len(w) > 5 and w[5].startswith(('/memfd:', '/dev/shm/', '/dev/zero'))
+                elif low and w[0] == ('Rss:' if shared else 'Anonymous:'):
+                    kb += int(w[1])
+        except (OSError, ValueError):
+            pass  # it has just ended
+    return kb / 1024
+most, looked = 0, 0
 while p.poll() is None:
+    if time.time() - looked > 1:
+        most, looked = max(most, memory()), time.time()
     if time.time() - t0 > job['time']:
         timed_out = True
         os.killpg(p.pid, signal.SIGKILL)
@@ -70,6 +96,13 @@ try:
     st = json.load(open('/lab/stats'))
 except (OSError, ValueError):
     st = {}
+if most:
+    st['memory_mb'] = round(most, 1)
+    room, swap = dev.get('room_mb'), dev.get('swap_mb', 0)
+    if room and most > room + swap:
+        problems.append('it used %d MB of memory: more than the %d MB a game finds free and the %d MB of swap' % (most, room, swap))
+    elif room and most > room:
+        notes.append('it used %d MB of memory, and a game finds about %d MB free: the rest goes to swap on the card, which is slow' % (most, room))
 if done:
     how = 'ran to the end of the script'
 elif timed_out:
@@ -95,6 +128,10 @@ def work():
         w = l.split()
         by.setdefault(int(w[0]), []).append([tuple(map(int, x.split(':'))) for x in w[1:]])
     out, speed = {}, {}
+    at = [tuple(map(int, l.split())) for l in open('/lab/when')] if job.get('speed') and os.path.exists('/lab/when') else []
+    lasted = {}  # seconds of the port's clock
+    for a, b in zip(at, at[1:]):
+        lasted[a[0]] = lasted.get(a[0], 0) + (b[1] - a[1]) / 1000
     for k, v in sorted(by.items()):
         each, threads = sorted(sum(x[1] for x in p) for p in v), {}
         for p in v:
@@ -108,6 +145,10 @@ def work():
             t = sorted(max(max((x[2] for x in p if len(x) > 2), default=0), sum(x[2] for x in p if len(x) > 2) / 2) / 1e9 for p in v)
             speed[names[k]] = {'pictures': len(v), 'average_ms': round(sum(t) / len(t), 2), 'heavy_ms': round(t[min(len(t) - 1, int(len(t) * .95))], 2),
                                'worst_ms': round(t[-1], 2)}
+            more = lambda i: sum(x[i] for p in v for x in p if len(x) > i) / len(v)
+            speed[names[k]].update(cpu_ms=round(more(2) / 1e9, 2), l2_misses=round(more(3)), wrong_branches=round(more(4)), calls=round(more(5), 1), waiting=m(more(6)))
+            if lasted.get(k, 0) >= 1:  # not more than the work allows: this computer has more cores than two
+                speed[names[k]].update(seconds=round(lasted[k], 1), a_second=round(min(len(v) / lasted[k], 1000 * len(t) / max(sum(t), .001)), 1))
     return out, speed
 if job['count']:
     if os.path.exists('/lab/counts'):

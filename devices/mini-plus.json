@@ -1,5 +1,7 @@
 {
   "name": "Miyoo Mini Plus",
   "model": 354,
-  "panel": [640, 480]
+  "panel": [640, 480],
+  "room_mb": 78,
+  "swap_mb": 128
 }

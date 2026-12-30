@@ -9,9 +9,12 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +44,8 @@ static int started, evfd = -1;
 static unsigned char *fbmem;
 static int fbw = 640, fbh = 480, fbfd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, evfds[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static unsigned fbyoff;
+static volatile unsigned long turns;       /* pictures shown by turning /dev/fb0's page */
+#define SHOWN (*(volatile unsigned long *)&frames + turns)
 static FILE *soundf;
 
 /* only with --count: LAB_COUNT is set then, and the plugin listens */
@@ -51,9 +56,143 @@ static void tell2(int op, unsigned a, unsigned b)
     if (on) { const int e = errno; syscall(LAB_CALL, op, a, b); errno = e; }
 }
 static void tell(int op, int a) { tell2(op, (unsigned)a, 0); }
+/* ---- the clock. The program runs many times slower here than on a Miyoo, mostly so with --speed. What goes by the clock (music, the steps
+ * of a game, a time limit) would be done many times over for each picture. So with LAB_SLOW=N all of its clocks go N times slower. */
+static const struct pace *pace; /* LAB_SLOW=auto: count.c finds the pace */
+static double fixed; /* or it is this */
+#define NS 1000000000ll
+static long long raw_ns(int clock) { struct timespec t = { 0, 0 }; syscall(SYS_clock_gettime, clock, &t); return (long long)t.tv_sec * NS + t.tv_nsec; }
+static long long start_at, apart; /* the computer's clock when the port began, and how far the time of day is from it */
+static void clock_setup(void)
+{
+    static int first, done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+    if (__sync_lock_test_and_set(&first, 1)) { while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_sched_yield); return; }
+    const char *e = getenv("LAB_SLOW");
+    start_at = raw_ns(CLOCK_MONOTONIC); apart = raw_ns(CLOCK_REALTIME) - start_at;
+    fixed = e && atof(e) >= 1 ? atof(e) : 1;
+    if (e && strcmp(e, "auto") == 0) {
+        const int f = (int)syscall(SYS_openat, AT_FDCWD, "/lab/pace", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        struct pace now = { 0, 0, start_at, start_at, 8 }, old;
+        if (f >= 0) {
+            if (syscall(SYS_pread64, f, &old, sizeof(old), 0, 0, 0) != (long)sizeof(old)) { if (syscall(SYS_write, f, &now, sizeof(now)) != (long)sizeof(now)) fixed = 8; } /* a second program goes by the first one's */
+            void *p = (void *)syscall(SYS_mmap2, NULL, 4096, PROT_READ, MAP_SHARED, f, 0);
+            if (p != MAP_FAILED) pace = p;
+            syscall(SYS_close, f);
+        }
+    }
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+}
+static struct pace pace_now(void)
+{
+    struct pace p = { 0, 0, start_at, start_at, fixed };
+    clock_setup();
+    if (!pace) { p.raw = p.port = start_at; p.slow = fixed; return p; }
+    for (;;) {
+        const unsigned n = atomic_load(&pace->seq);
+        p.raw = pace->raw; p.port = pace->port; p.slow = pace->slow;
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!(n & 1) && atomic_load(&pace->seq) == n) return p;
+        syscall(SYS_sched_yield);
+    }
+}
+static double slow(void) { return pace_now().slow; }
+static int slowed(void) { clock_setup(); return pace || fixed > 1; }
+static long long port_ns(long long raw) { const struct pace p = pace_now(); return p.port + (long long)((double)(raw - p.raw) / p.slow); }
+static long long raw_of(long long port) { const struct pace p = pace_now(); return p.raw + (long long)((double)(port - p.port) * p.slow); }
+static int is_real(int clock) { return clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE; }
+static struct timespec to_time(long long ns) { struct timespec t = { (time_t)(ns / NS), (long)(ns % NS) }; return t; }
+int clock_gettime(clockid_t clock, struct timespec *t)
+{
+    const long r = syscall(SYS_clock_gettime, clock, t);
+    if (r == 0 && slowed() && (is_real(clock) || clock == CLOCK_MONOTONIC || clock == CLOCK_MONOTONIC_RAW || clock == CLOCK_MONOTONIC_COARSE || clock == CLOCK_BOOTTIME))
+        *t = to_time(port_ns(raw_ns(CLOCK_MONOTONIC)) + (is_real(clock) ? apart : 0));
+    return (int)r;
+}
+int gettimeofday(struct timeval *v, __timezone_ptr_t zone)
+{
+    struct timespec t;
+    (void)zone;
+    if (clock_gettime(CLOCK_REALTIME, &t)) return -1;
+    v->tv_sec = t.tv_sec; v->tv_usec = t.tv_nsec / 1000;
+    return 0;
+}
+int nanosleep(const struct timespec *want, struct timespec *left)
+{
+    struct timespec t = *want, l = { 0, 0 };
+    if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= NS) { errno = EINVAL; return -1; }
+    if (slowed()) t = to_time((long long)((double)((long long)t.tv_sec * NS + t.tv_nsec) * slow()));
+    const long r = syscall(SYS_nanosleep, &t, &l);
+    if (r && left) *left = to_time((long long)((double)((long long)l.tv_sec * NS + l.tv_nsec) / slow()));
+    return (int)r;
+}
+int usleep(useconds_t us) { const struct timespec t = { us / 1000000, (long)(us % 1000000) * 1000 }; return nanosleep(&t, NULL); }
+unsigned sleep(unsigned s) { const struct timespec t = { (time_t)s, 0 }; struct timespec l = { 0, 0 }; return nanosleep(&t, &l) ? (unsigned)l.tv_sec : 0; }
+static struct timespec to_raw(const struct timespec *t) /* a time to wait until; which clock it is of shows in its size */
+{
+    if (!slowed()) return *t;
+    const long long v = (long long)t->tv_sec * NS + t->tv_nsec, a = t->tv_sec > 1000000000 ? apart : 0, w = raw_of(v - a) + a;
+    return w > 0 ? to_time(w) : *t;
+}
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *want, struct timespec *left)
+{
+    if (!(flags & TIMER_ABSTIME)) return nanosleep(want, left) ? errno : 0;
+    const struct timespec t = to_raw(want);
+    return syscall(SYS_clock_nanosleep, clock, flags, &t, NULL) ? errno : 0;
+}
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until)
+{
+    static int (*real)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "pthread_cond_timedwait");
+    const struct timespec t = to_raw(until);
+    return real(c, m, &t);
+}
+int sem_timedwait(sem_t *s, const struct timespec *until)
+{
+    static int (*real)(sem_t *, const struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "sem_timedwait");
+    const struct timespec t = to_raw(until);
+    return real(s, &t);
+}
+int poll(struct pollfd *f, nfds_t n, int ms) { return (int)syscall(SYS_poll, f, n, ms > 0 ? (int)(ms * slow()) : ms); }
+int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t)
+{
+    struct timeval v;
+    if (t && slowed()) { const double us = (t->tv_sec * 1e6 + t->tv_usec) * slow(); v.tv_sec = (time_t)(us / 1e6); v.tv_usec = (suseconds_t)(us - v.tv_sec * 1e6); t = &v; }
+    return (int)syscall(SYS__newselect, n, r, w, e, t);
+}
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
-static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
+/* A program may draw to /dev/fb0 and never turn its page. Then a few dots are watched (by the script's thread, which naps often):
+ * a picture is when they start to change after a rest. */
+static void look(void)
+{
+    enum { DOTS = 61 };
+    static uint32_t dot[DOTS];
+    static double moved, checked;
+    static int turned;
+    const double t = now_ms();
+    int other = 0;
+    if (turned || frames || !fbmem || t - checked < 4) return;
+    if (turns && !moved) { turned = 1; return; } /* this one turns pages */
+    checked = t;
+    for (int i = 0; i < DOTS; i++) {
+        const uint32_t v = *(volatile uint32_t *)(fbmem + (((size_t)fbyoff + fbh) * fbw * 4 - (size_t)fbh * fbw * 4 + ((size_t)fbh * fbw * 4 * (2 * i + 1) / (2 * DOTS) & ~(size_t)3)));
+        other |= v != dot[i]; dot[i] = v;
+    }
+    if (!other) return;
+    if (t - moved > (slowed() ? 8 : 50)) { pthread_mutex_lock(&mu); tell(LAB_PICTURE, 0); turns++; pthread_mutex_unlock(&mu); }
+    moved = t;
+}
+static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); look(); }
 
+/* when each section began by the port's clock, in ms: with the pictures counted in it that is how many it showed a second */
+static void when(int n)
+{
+    FILE *f = fopen("/lab/when", "a");
+    if (!f) return;
+    fprintf(f, "%d %lld\n", n, (port_ns(raw_ns(CLOCK_MONOTONIC)) - start_at) / 1000000);
+    fclose(f);
+}
 static void button(int b, int down)
 {
     pthread_mutex_lock(&mu);
@@ -117,6 +256,15 @@ static void shot(const char *name)
     pthread_mutex_unlock(&mu);
 }
 
+static void maps(void) /* which file is where, for the plugin's list of places */
+{
+    char b[4096];
+    size_t n;
+    FILE *f = fopen("/proc/self/maps", "r"), *g = f ? fopen("/lab/maps", "w") : NULL;
+    while (g && (n = fread(b, 1, sizeof(b), f)) > 0) fwrite(b, 1, n, g);
+    if (f) fclose(f);
+    if (g) fclose(g);
+}
 static void stats(double t0)
 {
     FILE *f = fopen("/lab/stats.new", "w");
@@ -133,11 +281,11 @@ static void stats(double t0)
 static void wait_for(int ms, unsigned long n, double t0)
 {
     const double end = now_ms() + ms;
-    const unsigned long f = frames;
+    const unsigned long f = SHOWN;
     static double said;
     for (;;) {
         const double t = now_ms();
-        if (t >= end && (frames - f >= n || t >= end + 3000 || !frames)) return;
+        if (t >= end && (SHOWN - f >= n || t >= end + 3000 || !SHOWN)) return;
         if (t - said > 500) { said = t; stats(t0); }
         nap(5);
     }
@@ -152,14 +300,14 @@ static void *engine(void *arg)
     FILE *f = fopen("/lab/script", "r");
     while (f && fgets(line, sizeof(line), f)) {
         if (sscanf(line, "wait %d", &n) == 1) wait_for(n, 0, t0);
-        else if (sscanf(line, "frames %d", &n) == 1) { const unsigned long to = frames + n; const double end = now_ms() + 60000; while (frames < to && now_ms() < end) nap(5); }
+        else if (sscanf(line, "frames %d", &n) == 1) { const unsigned long to = SHOWN + n; while (SHOWN < to) nap(5); } /* the run's time ends it */
         else if (sscanf(line, "hold %d", &n) == 1) wait_for(n, 3, t0); /* a slow program must see the button down */
-        else if (sscanf(line, "section %d", &n) == 1) tell(LAB_SECTION, n);
+        else if (sscanf(line, "section %d", &n) == 1) { tell(LAB_SECTION, n); when(n); }
         else if (sscanf(line, "down %d", &n) == 1) button(n, 1);
         else if (sscanf(line, "up %d", &n) == 1) button(n, 0);
         else if (sscanf(line, "shot %199s", a) == 1) shot(a);
         else if (strncmp(line, "poweroff", 8) == 0) { stats(t0); fprintf(stderr, "[lab] SIGTERM, as at a power off\n"); kill(getpid(), SIGTERM); }
-        else if (strncmp(line, "end", 3) == 0) { stats(t0); FILE *d = fopen("/lab/done", "w"); if (d) fclose(d); fflush(NULL); kill(getpid(), SIGKILL); }
+        else if (strncmp(line, "end", 3) == 0) { when(-1); stats(t0); if (getenv("LAB_PLACES")) maps(); tell(LAB_END, 0); FILE *d = fopen("/lab/done", "w"); if (d) fclose(d); fflush(NULL); kill(getpid(), SIGKILL); }
     }
     if (f) fclose(f);
     for (;;) wait_for(500, 0, t0), stats(t0);
@@ -269,7 +417,12 @@ int ioctl(int fd, unsigned long req, ...)
     } else if (req == FBIOPAN_DISPLAY || req == FBIOPUT_VSCREENINFO) {
         const unsigned y = ((struct fb_var_screeninfo *)arg)->yoffset;
         if (y <= (unsigned)fbh * 2) fbyoff = y;
-        if (req == FBIOPAN_DISPLAY) { pthread_mutex_lock(&mu); tell(LAB_PICTURE, 0); pthread_mutex_unlock(&mu); }
+        if (req == FBIOPAN_DISPLAY) { pthread_mutex_lock(&mu); tell(LAB_PICTURE, 0); turns++; pthread_mutex_unlock(&mu); }
+        if (req == FBIOPAN_DISPLAY && slowed()) { /* as on the Miyoo, this waits for the screen's next refresh */
+            const long long each = 16758000, left = each - (port_ns(raw_ns(CLOCK_MONOTONIC)) - start_at) % each;
+            const struct timespec t = to_time(left);
+            nanosleep(&t, NULL);
+        }
     }
     return 0;
 }

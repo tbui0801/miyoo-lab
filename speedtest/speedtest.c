@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/perf_event.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -106,6 +107,52 @@ static void mem_read(uint32_t n) { for (uint32_t d = 0; d < n; d += area) read_a
 static void mem_write(uint32_t n) { for (uint32_t d = 0; d < n; d += area) { memset(buf, d, area); __asm__ volatile("" : : : "memory"); } }
 static void mem_copy(uint32_t n) { for (uint32_t d = 0; d < n; d += area) { memcpy(buf2, buf, area); __asm__ volatile("" : : : "memory"); } }
 
+/* ---- several places at once, as a game does: clearing two pictures together, making a picture twice as large. n: lines of 64 bytes.
+ * Each place is an 8 MB part of its own; piece: how much of a line goes at a time; the places take turns. */
+#define PART (BIG / 4)
+#define ST(r) "vst1.32 {d0-d1}, [%" #r "]!\n"
+#define LD(r) "vld1.32 {d0-d1}, [%" #r "]!\n"
+#define ROUNDS(count, body, ...) do { uint32_t left = (count); __asm__ volatile("1:\n" body " subs %0, %0, #1\n bne 1b\n" : "+r"(left), __VA_ARGS__ : : "cc", "memory", "q0"); } while (0)
+#define PLACES uint8_t *a = buf, *b = buf + PART + 1088, *c = buf + PART * 2 + 2176, *d = buf + PART * 3 + 3264
+#define LINES (PART / 64 - 64)
+#define AS_MUCH(places) const uint32_t lines = n / (places) < LINES ? n / (places) : LINES; for (n = lines ? n / (places) / lines : 0; n; n--) /* in rounds of at most a part */
+static NOINLINE void fill_1(uint32_t n) { AS_MUCH(1) { uint8_t *a = buf; ROUNDS(lines, ST(1) ST(1) ST(1) ST(1), "+r"(a)); } }
+static NOINLINE void fill_2(uint32_t n) { AS_MUCH(2) { PLACES; (void)c; (void)d; ROUNDS(lines * 4, ST(1) ST(2), "+r"(a), "+r"(b)); } }
+static NOINLINE void fill_4(uint32_t n) { AS_MUCH(4) { PLACES; ROUNDS(lines * 4, ST(1) ST(2) ST(3) ST(4), "+r"(a), "+r"(b), "+r"(c), "+r"(d)); } }
+static NOINLINE void fill_2_lines(uint32_t n) { AS_MUCH(2) { PLACES; (void)c; (void)d; ROUNDS(lines, ST(1) ST(1) ST(1) ST(1) ST(2) ST(2) ST(2) ST(2), "+r"(a), "+r"(b)); } }
+static NOINLINE void read_1(uint32_t n) { AS_MUCH(1) { uint8_t *a = buf; ROUNDS(lines, LD(1) LD(1) LD(1) LD(1), "+r"(a)); } }
+static NOINLINE void read_2(uint32_t n) { AS_MUCH(2) { PLACES; (void)c; (void)d; ROUNDS(lines * 4, LD(1) LD(2), "+r"(a), "+r"(b)); } }
+static NOINLINE void read_4(uint32_t n) { AS_MUCH(4) { PLACES; ROUNDS(lines * 4, LD(1) LD(2) LD(3) LD(4), "+r"(a), "+r"(b), "+r"(c), "+r"(d)); } }
+/* runs of a few lines, then somewhere else: a small picture put into a large one. area: bytes in a run, the next one starts 2560 further */
+static NOINLINE void runs(uint32_t n, int store)
+{
+    const uint32_t each = area / 64;
+    uint8_t *p = buf;
+    for (uint32_t done = 0; done < n; done += each, p += 2560) {
+        if (p + 2560 > buf + BIG) p = buf;
+        uint8_t *a = p;
+        if (store) ROUNDS(each, ST(1) ST(1) ST(1) ST(1), "+r"(a)); else ROUNDS(each, LD(1) LD(1) LD(1) LD(1), "+r"(a));
+    }
+}
+static void fill_runs(uint32_t n) { runs(n, 1); }
+static void read_runs(uint32_t n) { runs(n, 0); }
+static NOINLINE void change(uint32_t n) /* a word of every line, read and written back */
+{
+    for (uint32_t i = 0; i < n * 64; i += 64) (*(volatile uint32_t *)(buf + (i & (BIG - 1))))++;
+}
+/* ---- results that wait for others in ways a game's drawing does */
+#define SPIN(n, body) do { uint32_t left = (n) / 8; uint32_t t[8] __attribute__((aligned(16))) = { 1, 2, 3 }; __asm__ volatile("1:\n" body body body body body body body body " subs %0, %0, #1\n bne 1b\n" \
+    : "+r"(left) : "r"(t) : "cc", "memory", "r2", "r3", "q0", "q1", "q2", "q3", "q8", "q9"); sink = t[0]; } while (0)
+static NOINLINE void store_load(uint32_t n) { SPIN(n, "str r2, [%1]\n ldr r2, [%1]\n"); }
+static NOINLINE void neon_store_load(uint32_t n) { SPIN(n, "vstr d0, [%1]\n vldr d0, [%1]\n"); }
+static NOINLINE void neon_load_use(uint32_t n) { SPIN(n, "vld1.32 {d0-d1}, [%1]\n vadd.i32 q1, q0, q0\n"); }
+static NOINLINE void neon_load_half(uint32_t n) { SPIN(n, "vld1.8 {d0}, [%1]\n vand d1, d0, d0\n"); }
+static NOINLINE void neon_mask(uint32_t n) { SPIN(n, "vadd.f32 q0, q1, q2\n vcge.s32 q8, q0, q2\n vmovn.i32 d16, q8\n vmovn.i16 d16, q8\n vand d6, d6, d16\n"); }
+static NOINLINE void neon_free(uint32_t n) { SPIN(n, "vadd.f32 q0, q2, q2\n vadd.f32 q1, q2, q2\n"); }
+static NOINLINE void neon_to_core(uint32_t n) { SPIN(n, "vmov r2, s0\n add r3, r2, #1\n vmov s0, r3\n"); }
+static NOINLINE void float_test(uint32_t n) { SPIN(n, "vcmpe.f32 s0, s4\n vmrs APSR_nzcv, fpscr\n it gt\n addgt r3, r3, #1\n"); }
+static NOINLINE void float_multiply_add(uint32_t n) { SPIN(n, "vmla.f32 s0, s4, s5\n"); }
+
 /* ---- both cores at once: each does the whole work, so on two free cores it takes as long as one */
 static void (*pair_work)(uint32_t);
 static uint32_t pair_n;
@@ -120,6 +167,46 @@ static void pair(void (*f)(uint32_t), uint32_t n)
 }
 static void pair_add(uint32_t n) { pair(add_chain, n); }
 static void pair_read(uint32_t n) { pair(mem_read, n); }
+
+static void pair_wait(uint32_t n) { pair(chase, n); }
+static void pair_fill(uint32_t n) { pair(fill_2, n); }
+static void pair_change(uint32_t n) { pair(change, n); }
+
+/* ---- what a program that acts out another processor does: tables of jumps, flags, bits. In ARM code, as most ports are */
+#define ARM __attribute__((target("arm"))) NOINLINE
+#define SPIN_ARM(n, body) do { uint32_t left = (n) / 8; uint32_t t[8] __attribute__((aligned(16))) = { 1, 2, 3 }; __asm__ volatile("mov r2, #1\n mov r3, #2\n mov r4, #3\n mov r5, #4\n 1:\n" body body body body body body body body " subs %0, %0, #1\n bne 1b\n" \
+    : "+r"(left) : "r"(t) : "cc", "memory", "r2", "r3", "r4", "r5", "r6", "r8", "q0", "q1", "q2", "q3", "q8", "q9"); sink = t[0]; } while (0)
+static ARM void load_use(uint32_t n) { SPIN_ARM(n, "ldr r2, [%1]\n add r3, r2, #1\n"); }
+static ARM void load_address(uint32_t n) { SPIN_ARM(n, "ldr r2, [%1]\n and r2, r2, #0\n ldr r3, [%1, r2]\n"); }
+static ARM void load_test(uint32_t n) { SPIN_ARM(n, "ldr r2, [%1]\n cmp r2, #99\n beq 3f\n 3:\n"); }
+static ARM void jumps(uint32_t n) { SPIN_ARM(n, "b 3f\n nop\n nop\n nop\n 3: add r2, r2, #1\n"); }
+static ARM void test_jump(uint32_t n) { SPIN_ARM(n, "cmp r5, #4\n beq 3f\n nop\n nop\n 3: add r2, r2, #1\n"); }
+static ARM void ifs(uint32_t n) { SPIN_ARM(n, "cmp r2, #1\n moveq r3, #5\n addne r3, r3, #1\n orreq r4, r4, #2\n"); }
+static ARM void shifts(uint32_t n) { SPIN_ARM(n, "add r3, r4, r5, lsl #3\n and r6, r3, r5, lsr #2\n"); }
+static ARM void shifts_apart(uint32_t n) { SPIN_ARM(n, "add r3, r4, r5, lsl #3\n and r6, r4, r5, lsr #2\n"); }
+static ARM void bits(uint32_t n) { SPIN_ARM(n, "ubfx r3, r4, #3, #5\n lsr r6, r3, #2\n bic r3, r6, #1\n"); }
+static ARM void add_registers(uint32_t n) { SPIN_ARM(n, "add r3, r4, r5\n eor r6, r4, r2\n"); }
+static ARM void long_multiply(uint32_t n) { SPIN_ARM(n, "umull r3, r6, r4, r5\n adds r3, r3, r2\n adc r6, r6, #0\n"); }
+static ARM void store_byte_load(uint32_t n) { SPIN_ARM(n, "strb r2, [%1]\n ldr r3, [%1]\n"); }
+static ARM void several(uint32_t n) { SPIN_ARM(n, "stm %1, {r2-r5}\n ldm %1, {r2-r5}\n"); }
+static ARM void neon_pair_float(uint32_t n) { SPIN_ARM(n, "vadd.f32 d0, d4, d5\n vmul.f32 d1, d4, d5\n"); }
+static ARM void neon_after(uint32_t n) { SPIN_ARM(n, "vadd.f32 q0, q1, q2\n vadd.f32 q1, q0, q2\n"); }
+static ARM void neon_int_after(uint32_t n) { SPIN_ARM(n, "vadd.i32 q0, q1, q2\n vadd.i32 q1, q0, q2\n"); }
+static ARM void neon_convert(uint32_t n) { SPIN_ARM(n, "vcvt.s32.f32 q0, q1\n vshr.s32 q8, q0, #2\n vzip.32 q8, q9\n"); }
+static ARM void neon_spill(uint32_t n) { SPIN_ARM(n, "vst1.32 {d0-d1}, [%1]\n vld1.32 {d2-d3}, [%1]\n"); }
+static ARM void neon_dup(uint32_t n) { SPIN_ARM(n, "vmla.f32 s0, s4, s5\n vdup.32 q8, d0[0]\n vadd.f32 q9, q8, q2\n"); }
+static ARM uint32_t act(const uint8_t *code, uint32_t n)
+{
+    uint32_t a = 1, b = 2;
+    for (uint32_t i = 0; i < n; i++) switch (code[i]) {
+        case 0: a += b; break; case 1: b ^= a; break; case 2: a -= 7; break; case 3: b += a << 3; break;
+        case 4: a &= ~b; break; case 5: b |= 9; break; case 6: a = b >> 2; break; case 7: b = a * 5; break;
+    }
+    return a + b;
+}
+static void table_same(uint32_t n) { memset(buf, 3, 4096); for (; n >= 4096; n -= 4096) sink = act(buf, 4096); }
+static void table_loop(uint32_t n) { for (int i = 0; i < 4096; i++) buf[i] = "\0\1\5\3\2\7"[i % 6]; for (; n >= 4096; n -= 4096) sink = act(buf, 4096); }
+static void table_random(uint32_t n) { seed = 7; for (int i = 0; i < 4096; i++) buf[i] = rnd() >> 11 & 7; for (; n >= 4096; n -= 4096) sink = act(buf, 4096); }
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -243,6 +330,30 @@ static void progress(int done, int all)
     show(page ^ 1);
 }
 
+/* ---- what the processor counts itself, for this program and its threads, without the system's part */
+static const struct { const char *name; int type, config; } counts[] = { { "cycles", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES },
+    { "instructions", PERF_TYPE_RAW, 0x08 }, { "l1_misses", PERF_TYPE_RAW, 0x03 }, { "l2_misses", PERF_TYPE_RAW, 0x17 }, { "wrong_branches", PERF_TYPE_RAW, 0x10 } };
+#define COUNTS ((int)(sizeof(counts) / sizeof(*counts)))
+static int counter[COUNTS];
+static void count_setup(void)
+{
+    for (int i = 0; i < COUNTS; i++) {
+        struct perf_event_attr a;
+        memset(&a, 0, sizeof(a));
+        a.size = sizeof(a); a.type = counts[i].type; a.config = counts[i].config;
+        a.exclude_kernel = a.exclude_hv = a.inherit = 1;
+        a.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+        counter[i] = (int)syscall(__NR_perf_event_open, &a, 0, -1, -1, 0UL);
+    }
+}
+typedef uint64_t count_t[COUNTS][3]; /* the count, how long it was wanted, how long it really counted (the counters may be shared) */
+static void count_now(count_t v) { for (int i = 0; i < COUNTS; i++) if (counter[i] < 0 || read(counter[i], v[i], sizeof(v[i])) != (ssize_t)sizeof(v[i])) memset(v[i], 0, sizeof(v[i])); }
+static double count_since(const count_t a, const count_t b, int i)
+{
+    const double ran = (double)(b[i][2] - a[i][2]);
+    return ran > 0 ? (double)(b[i][0] - a[i][0]) * (double)(b[i][1] - a[i][1]) / ran : 0;
+}
+
 /* ---- the list */
 static const struct check { const char *name, *unit; void (*run)(uint32_t); uint32_t n, area; int screen; } checks[] = {
     { "add_chain", "op", add_chain, 96000000 }, { "add_free", "op", add_free, 128000000 }, { "mul_chain", "op", mul_chain, 48000000 },
@@ -256,7 +367,21 @@ static const struct check { const char *name, *unit; void (*run)(uint32_t); uint
     { "read_16k", "byte", mem_read, 256 << 20, 16 << 10 }, { "read_128k", "byte", mem_read, 128 << 20, 128 << 10 }, { "read_8m", "byte", mem_read, 64 << 20, 8 << 20 },
     { "write_16k", "byte", mem_write, 256 << 20, 16 << 10 }, { "write_128k", "byte", mem_write, 128 << 20, 128 << 10 }, { "write_8m", "byte", mem_write, 64 << 20, 8 << 20 },
     { "copy_16k", "byte", mem_copy, 128 << 20, 16 << 10 }, { "copy_128k", "byte", mem_copy, 64 << 20, 128 << 10 }, { "copy_8m", "byte", mem_copy, 32 << 20, 8 << 20 },
+    { "fill_1", "line", fill_1, LINES * 4 }, { "fill_2", "line", fill_2, LINES * 4 }, { "fill_4", "line", fill_4, LINES * 4 }, { "fill_2_lines", "line", fill_2_lines, LINES * 4 },
+    { "read_1", "line", read_1, LINES * 4 }, { "read_2", "line", read_2, LINES * 4 }, { "read_4", "line", read_4, LINES * 4 },
+    { "fill_runs_64", "line", fill_runs, 100000, 64 }, { "fill_runs_128", "line", fill_runs, 200000, 128 }, { "fill_runs_256", "line", fill_runs, 200000, 256 }, { "fill_runs_1k", "line", fill_runs, 200000, 1024 },
+    { "read_runs_64", "line", read_runs, 100000, 64 }, { "read_runs_128", "line", read_runs, 200000, 128 }, { "read_runs_256", "line", read_runs, 200000, 256 }, { "read_runs_1k", "line", read_runs, 200000, 1024 },
+    { "change_lines", "line", change, BIG / 64 },
+    { "store_load", "op", store_load, 20000000 }, { "neon_store_load", "op", neon_store_load, 10000000 }, { "neon_load_use", "op", neon_load_use, 20000000 }, { "neon_load_half", "op", neon_load_half, 20000000 },
+    { "neon_mask", "op", neon_mask, 8000000 }, { "neon_free", "op", neon_free, 20000000 }, { "neon_to_core", "op", neon_to_core, 10000000 }, { "float_test", "op", float_test, 10000000 }, { "float_mla", "op", float_multiply_add, 10000000 },
     { "both_cores_add", "op", pair_add, 96000000 }, { "both_cores_read_8m", "byte", pair_read, 64 << 20, 8 << 20 },
+    { "both_cores_wait_4m", "read", pair_wait, 1600000, 4 << 20 }, { "both_cores_fill_2", "line", pair_fill, LINES * 4 }, { "both_cores_change", "line", pair_change, BIG / 64 },
+    { "load_use", "op", load_use, 10000000 }, { "load_address", "op", load_address, 10000000 }, { "load_test", "op", load_test, 10000000 }, { "jumps", "op", jumps, 10000000 },
+    { "test_jump", "op", test_jump, 10000000 }, { "ifs", "op", ifs, 10000000 }, { "shifts", "op", shifts, 10000000 }, { "shifts_apart", "op", shifts_apart, 10000000 },
+    { "bits", "op", bits, 10000000 }, { "add_registers", "op", add_registers, 10000000 }, { "long_multiply", "op", long_multiply, 10000000 }, { "store_byte_load", "op", store_byte_load, 10000000 },
+    { "several", "op", several, 10000000 }, { "neon_pair_float", "op", neon_pair_float, 10000000 }, { "neon_after", "op", neon_after, 10000000 }, { "neon_int_after", "op", neon_int_after, 10000000 },
+    { "neon_convert", "op", neon_convert, 10000000 }, { "neon_spill", "op", neon_spill, 10000000 }, { "neon_dup", "op", neon_dup, 10000000 },
+    { "table_same", "op", table_same, 4096 * 1000 }, { "table_loop", "op", table_loop, 4096 * 1000 }, { "table_random", "op", table_random, 4096 * 1000 },
     { "handoff", "round", handoff, 3000 }, { "system_call", "call", system_calls, 200000 }, { "sleep_1ms", "sleep", sleeps, 100 },
     { "game_sort", "number", game_sort, 100000 }, { "game_blend", "dot", game_blend, 640 * 480 * 8 }, { "game_script", "op", game_script, 6000000 },
     { "game_3d", "point", game_3d, 2000000 },
@@ -318,13 +443,15 @@ int main(void)
     fact(f, "heat_before", HEAT);
     fact(f, "memory", "/proc/meminfo");
     fprintf(f, "  \"checks\": {");
+    count_setup();
     for (int i = 0, first = 1; i < CHECKS; i++) {
         const struct check *c = &checks[i];
         double t[RUNS];
+        count_t before, after;
         progress(i, CHECKS);
         if (c->screen && !fb) continue;
         area = c->area;
-        if (c->run == chase) chase_setup();
+        if (c->run == chase || c->run == pair_wait) chase_setup();
         if (c->run == game_blend) memset(buf2, 0x7F, 640 * 480 * 4);
         if (getenv("LAB_COUNT")) { /* in miyoo-lab --speed: once to fill the caches, once that is counted; and less of it, as it is slow there */
             const uint32_t n = c->area >= 1u << 20 || c->run == game_sort || c->screen ? c->n : c->run == game_blend ? c->n / 8 : c->n / 16;
@@ -336,11 +463,14 @@ int main(void)
             first = 0;
             continue;
         }
-        for (int r = 0; r < RUNS; r++) { const double a = now(); c->run(c->n); t[r] = now() - a; }
+        for (int r = 0; r < RUNS; r++) { if (r == 1) count_now(before); const double a = now(); c->run(c->n); t[r] = now() - a; }
+        count_now(after);
         fprintf(f, "%s\n    \"%s\": {\"unit\": \"%s\", \"n\": %u, \"ms\": [", first ? "" : ",", c->name, c->unit, c->n);
         for (int r = 0; r < RUNS; r++) fprintf(f, "%s%.3f", r ? ", " : "", t[r]);
         qsort(t, RUNS, sizeof(*t), by_time);
-        fprintf(f, "], \"ns_each\": %.4f}", t[RUNS / 2] * 1e6 / c->n);
+        fprintf(f, "], \"ns_each\": %.4f", t[RUNS / 2] * 1e6 / c->n);
+        for (int k = 0; k < COUNTS; k++) if (counter[k] >= 0) fprintf(f, ", \"%s\": %.5f", counts[k].name, count_since(before, after, k) / (RUNS - 1) / c->n);
+        fprintf(f, "}");
         printf("%-20s %10.3f ms  %12.4f ns a %s\n", c->name, t[RUNS / 2], t[RUNS / 2] * 1e6 / c->n, c->unit);
         fflush(stdout);
         first = 0;

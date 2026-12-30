@@ -14,5 +14,8 @@ void lab_sound(const void *data, int bytes, int freq, int channels, int bits);
 /* to count.c, by a system call that Linux does not have: a picture ends; the thread's work is the lab's own (OFF, ON);
  * the script's section begins; where the screen's memory is */
 #define LAB_CALL 9999
-enum { LAB_PICTURE = 1, LAB_OFF, LAB_ON, LAB_SECTION, LAB_SCREEN };
+/* The port's clock with --speed: count.c knows what the work would have taken on a Mini Plus and what it took here, and keeps the
+ * clock's pace by that in /lab/pace, for lab.c. seq is odd while it writes. At `raw` (the computer's clock, ns) the port's showed `port`. */
+struct pace { _Atomic unsigned seq; unsigned unused; long long raw, port; double slow; };
+enum { LAB_PICTURE = 1, LAB_OFF, LAB_ON, LAB_SECTION, LAB_SCREEN, LAB_END };
 #endif

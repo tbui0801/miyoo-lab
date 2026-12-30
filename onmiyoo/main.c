@@ -4,16 +4,23 @@
  *   game run <app> <job> <out> <s>  starts <app>/launch.sh, presses <job>/script's buttons, takes its pictures, writes <out>/stats
  *   game shot                       the screen as it is, a PPM on the standard output
  */
+#define _GNU_SOURCE /* pipe2 */
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/perf_event.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "draw2d.h"
@@ -79,26 +86,209 @@ static int shot(FILE *f)
     return ok;
 }
 
-/* ---- the pictures the game shows: each one moves the screen's start (yoffset) to another page */
+/* ---- how much work the game does: what the processor itself counts for the game and everything it starts */
+#define SECTIONS 64
+enum { CYCLES, INSTRUCTIONS, CYCLES_OWN, L2_MISSES, WRONG_BRANCHES, COUNTS }; /* all but the first without the system's part */
+static int counter[COUNTS] = { -1, -1, -1, -1, -1 };
+static uint64_t counted[COUNTS];
+static struct { uint64_t n[COUNTS]; double cpu, busiest; } work[SECTIONS]; /* cpu: ms, of all threads; busiest: of one */
+static struct { int tid; uint64_t last; double here; } thread[128];
+static int threads;
+static pid_t game;
+static void count_from(pid_t pid) /* it has not started its program yet, and the counters wait for that */
+{
+    static const int raw[COUNTS] = { 0, 0x08, 0x11, 0x17, 0x10 }; /* the Cortex-A7's own numbers */
+    for (int i = 0; i < COUNTS; i++) {
+        struct perf_event_attr a;
+        memset(&a, 0, sizeof a);
+        a.size = sizeof a;
+        a.type = i ? PERF_TYPE_RAW : PERF_TYPE_HARDWARE;
+        a.config = i ? (unsigned)raw[i] : PERF_COUNT_HW_CPU_CYCLES;
+        a.disabled = a.enable_on_exec = a.inherit = a.exclude_hv = 1;
+        a.exclude_kernel = i > 0;
+        a.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+        counter[i] = (int)syscall(__NR_perf_event_open, &a, pid, -1, -1, 0UL);
+        if (counter[i] < 0) fprintf(stderr, "[lab] counter %d: %s\n", i, strerror(errno));
+        else fcntl(counter[i], F_SETFD, FD_CLOEXEC);
+    }
+}
+/* About a thousand times a second of processor time, on each core: where is the game? The place is the program's own, also while
+ * the system works for it, so a call that waits (sched_yield) can be told from work. real.py makes sense of the list. */
+#define PLACES 32768
+static struct place { uint32_t pc, lr, tid, n; uint8_t section, system; } *place;
+static struct { int fd; struct perf_event_mmap_page *m; } sampler[2] = { { -1, NULL }, { -1, NULL } };
+static unsigned long lost;
+static int most_pid, used;
+static char *maps; /* where the game's code is, as last seen: it may have ended when the list is written */
+#define RING (64 * 4096)
+static void sample_from(pid_t pid)
+{
+    place = calloc(PLACES, sizeof *place);
+    for (int c = 0; place && c < 2; c++) {
+        struct perf_event_attr a;
+        memset(&a, 0, sizeof a);
+        a.size = sizeof a;
+        a.type = PERF_TYPE_HARDWARE; a.config = PERF_COUNT_HW_CPU_CYCLES;
+        a.sample_period = 1200000;
+        a.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_REGS_USER;
+        a.sample_regs_user = 1u << 14 | 1u << 15;
+        a.disabled = a.enable_on_exec = a.inherit = a.exclude_hv = 1;
+        sampler[c].fd = (int)syscall(__NR_perf_event_open, &a, pid, c, -1, 0UL);
+        if (sampler[c].fd < 0) { fprintf(stderr, "[lab] sampler %d: %s\n", c, strerror(errno)); continue; }
+        fcntl(sampler[c].fd, F_SETFD, FD_CLOEXEC);
+        void *m = mmap(NULL, 4096 + RING, PROT_READ | PROT_WRITE, MAP_SHARED, sampler[c].fd, 0);
+        if (m == MAP_FAILED) fprintf(stderr, "[lab] sampler %d: %s\n", c, strerror(errno));
+        else sampler[c].m = m;
+    }
+}
+static void ring_copy(const unsigned char *ring, uint64_t at, void *to, size_t n)
+{
+    for (size_t i = 0; i < n; i++) ((unsigned char *)to)[i] = ring[(at + i) & (RING - 1)];
+}
+static void samples(int k)
+{
+    for (int c = 0; c < 2; c++) {
+        struct perf_event_mmap_page *m = sampler[c].m;
+        if (!m) continue;
+        const unsigned char *ring = (const unsigned char *)m + 4096;
+        const uint64_t head = __atomic_load_n(&m->data_head, __ATOMIC_ACQUIRE);
+        uint64_t at = m->data_tail;
+        while (at < head) {
+            struct perf_event_header h;
+            struct { uint64_t ip; uint32_t pid, tid; uint64_t abi, lr, pc; } s;
+            ring_copy(ring, at, &h, sizeof h);
+            if (h.size < sizeof h) { at = head; break; }
+            if (h.type == PERF_RECORD_LOST) lost++;
+            if (h.type == PERF_RECORD_SAMPLE && h.size >= sizeof h + sizeof s) {
+                ring_copy(ring, at + sizeof h, &s, sizeof s);
+                uint32_t pc = (uint32_t)s.pc, lr = (uint32_t)s.lr;
+                if (used > PLACES / 4) { pc &= ~63u; lr = 0; } /* a game that is all over the place: less exact, so that there is room for all */
+                const uint8_t sys = (h.misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL;
+                uint32_t i = (pc * 2654435761u ^ lr * 40503u ^ s.tid * 977u ^ (uint32_t)k * 31u ^ sys) % PLACES, tries = 0;
+                while (place[i].n && !(place[i].pc == pc && place[i].lr == lr && place[i].tid == s.tid && place[i].section == k && place[i].system == sys) && ++tries < 64) i = (i + 1) % PLACES;
+                if (tries < 64) { used += !place[i].n; place[i].pc = pc; place[i].lr = lr; place[i].tid = s.tid; place[i].section = (uint8_t)k; place[i].system = sys; place[i].n++; most_pid = (int)s.pid; }
+                else lost++;
+            }
+            at += h.size;
+        }
+        __atomic_store_n(&m->data_tail, head, __ATOMIC_RELEASE);
+    }
+}
+static void look_at_maps(void) /* where the program and its libraries are */
+{
+    char p[64], l[400], *all = NULL;
+    size_t n = 0;
+    if (!most_pid) return;
+    snprintf(p, sizeof p, "/proc/%d/maps", most_pid);
+    FILE *m = fopen(p, "r"), *o = m ? open_memstream(&all, &n) : NULL;
+    while (o && fgets(l, sizeof l, m)) if (strstr(l, "xp ")) fprintf(o, "map %s", l);
+    if (o) fclose(o);
+    if (m) fclose(m);
+    if (all && n) { free(maps); maps = all; } else free(all);
+}
+static void write_places(const char *path)
+{
+    char l[400];
+    FILE *f = fopen(path, "w"), *m;
+    if (!f || !place) { if (f) fclose(f); return; }
+    look_at_maps();
+    if (maps) fputs(maps, f);
+    if ((m = fopen("/proc/self/maps", "r"))) { /* the same C library is in this program: where its waiting call is */
+        const uint32_t y = (uint32_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sched_yield") & ~1u;
+        unsigned a, b, off;
+        char name[200];
+        while (fgets(l, sizeof l, m)) if (sscanf(l, "%x-%x %*s %x %*s %*s %199s", &a, &b, &off, name) == 4 && y >= a && y < b) fprintf(f, "yield %x %s\n", y - a + off, name);
+        fclose(m);
+    }
+    fprintf(f, "lost %lu\n", lost);
+    for (int i = 0; i < PLACES; i++) if (place[i].n) fprintf(f, "at %d %d %u %x %x %u\n", place[i].section, place[i].system, place[i].tid, place[i].pc, place[i].lr, place[i].n);
+    fclose(f);
+}
+static uint64_t time_of(int pid, int tid) /* a thread's processor time in ns; this system counts it in steps of 10 ms */
+{
+    char path[64], t[512], *p;
+    unsigned long own = 0, system = 0;
+    snprintf(path, sizeof path, "/proc/%d/task/%d/stat", pid, tid);
+    const int f = open(path, O_RDONLY | O_CLOEXEC);
+    const ssize_t n = f < 0 ? -1 : read(f, t, sizeof t - 1);
+    if (f >= 0) close(f);
+    if (n <= 0) return 0;
+    t[n] = 0;
+    if (!(p = strrchr(t, ')')) || sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &own, &system) != 2) return 0;
+    return (uint64_t)(own + system) * 1000000000u / (unsigned long)sysconf(_SC_CLK_TCK);
+}
+static void tally(int k, int last) /* adds what was done since the last time to section k; last: that section is over */
+{
+    char path[300];
+    struct dirent *p, *t;
+    for (int i = 0; i < COUNTS; i++) {
+        uint64_t v[3];
+        if (counter[i] < 0 || read(counter[i], v, sizeof v) != (ssize_t)sizeof v || !v[2]) continue;
+        if (v[2] < v[1]) v[0] = (uint64_t)((double)v[0] * (double)v[1] / (double)v[2]); /* it had to share the counter */
+        if (v[0] > counted[i]) { work[k].n[i] += v[0] - counted[i]; counted[i] = v[0]; }
+    }
+    DIR *all = opendir("/proc");
+    while (all && (p = readdir(all))) {
+        const int pid = atoi(p->d_name);
+        if (pid <= 0 || getpgid(pid) != game) continue;
+        snprintf(path, sizeof path, "/proc/%d/task", pid);
+        DIR *d = opendir(path);
+        while (d && (t = readdir(d))) {
+            const int tid = atoi(t->d_name);
+            int i = 0;
+            if (tid <= 0) continue;
+            const uint64_t ns = time_of(pid, tid);
+            while (i < threads && thread[i].tid != tid) i++;
+            if (i == threads) { if (threads == 128) continue; threads++; thread[i].tid = tid; }
+            if (ns > thread[i].last) { thread[i].here += (double)(ns - thread[i].last) / 1e6; thread[i].last = ns; }
+        }
+        if (d) closedir(d);
+    }
+    if (all) closedir(all);
+    if (!last) return;
+    for (int i = 0; i < threads; i++) {
+        work[k].cpu += thread[i].here;
+        if (thread[i].here > work[k].busiest) work[k].busiest = thread[i].here;
+        thread[i].here = 0;
+    }
+}
+
+/* ---- the pictures the game shows: each one moves the screen's start (yoffset) to another page. For a game that stays on one
+ * page, a few dots are watched: a picture is when they start to change after a rest */
 static volatile int watching = 1, now;  /* now: the script's section */
 static volatile unsigned long pictures;
-#define SECTIONS 64
-static struct { unsigned long n; double ms, longest, slow_from; unsigned slow_n; float slowest; } sec[SECTIONS]; /* slowest: pictures in the poorest second */
+static struct { unsigned long n, changes; double ms, longest, slow_from; unsigned slow_n; float slowest; } sec[SECTIONS]; /* slowest: pictures in the poorest second */
 static void *watch(void *unused)
 {
     struct fb_var_screeninfo v;
     int fb = open("/dev/fb0", O_RDONLY | O_CLOEXEC), in = -1;
     unsigned last = 0;
-    double shown = 0, tick = 0;
+    double shown = 0, tick = 0, tallied = 0, moved = 0, sampled = 0;
+    enum { DOTS = 61 };
+    uint32_t dot[DOTS] = { 0 };
+    const volatile unsigned char *px = MAP_FAILED;
+    size_t size = 0;
     (void)unused;
     if (fb < 0 || ioctl(fb, FBIOGET_VSCREENINFO, &v)) return NULL;
     last = v.yoffset;
+    struct fb_fix_screeninfo x;
+    if (ioctl(fb, FBIOGET_FSCREENINFO, &x) == 0) { size = (size_t)x.line_length * v.yres; px = mmap(NULL, size * (v.yres_virtual / v.yres), PROT_READ, MAP_SHARED, fb, 0); }
     for (; watching; usleep(2000)) {
         const double t = mi_ms();
         const int k = now;
         if (ioctl(fb, FBIOGET_VSCREENINFO, &v)) continue;
-        if (k != in) { in = k; shown = tick = t; sec[k].slow_from = t; sec[k].slow_n = 0; }
+        if (k != in || t - sampled > 50) { samples(in >= 0 ? in : k); sampled = t; }
+        if (k != in) { if (in >= 0) tally(in, 1); tallied = t; in = k; shown = tick = t; sec[k].slow_from = t; sec[k].slow_n = 0; }
         sec[k].ms += t - tick; tick = t;
+        if (t - tallied > 2000) { tally(k, 0); look_at_maps(); tallied = t; }
+        if (px != MAP_FAILED && v.yoffset + v.yres <= v.yres_virtual) {
+            int other = 0;
+            for (int i = 0; i < DOTS; i++) {
+                const uint32_t c = *(const volatile uint32_t *)(px + (size_t)v.yoffset * x.line_length + (size * (size_t)(2 * i + 1) / (2 * DOTS) & ~(size_t)3));
+                other |= c != dot[i]; dot[i] = c;
+            }
+            if (other) { if (t - moved > 7) sec[k].changes++; moved = t; }
+        }
         if (v.yoffset != last) { last = v.yoffset; sec[k].n++; sec[k].slow_n++; pictures++; shown = t; }
         if (t - shown > sec[k].longest) sec[k].longest = t - shown;
         if (t - sec[k].slow_from >= 1000) {
@@ -107,6 +297,7 @@ static void *watch(void *unused)
             sec[k].slow_from = t; sec[k].slow_n = 0;
         }
     }
+    if (in >= 0) tally(in, 1);
     close(fb);
     return NULL;
 }
@@ -122,7 +313,6 @@ static long free_kb(void)
 
 /* ---- a run ---- */
 static int pad = -1, status, gone;
-static pid_t game;
 static volatile sig_atomic_t stopped;
 static double deadline;
 static long least = -1;
@@ -188,15 +378,19 @@ static int run(const char *app, const char *job, const char *out, int seconds)
     int off = 0, down[16] = { 0 }, first = 1;
     pthread_t th;
     FILE *f, *s;
+    int go[2];
     signal(SIGTERM, on_stop); signal(SIGINT, on_stop); signal(SIGHUP, SIG_IGN);
     snprintf(path, sizeof path, "%s/script", job);
     if (!(s = fopen(path, "r"))) return 1;
     if ((pad = open("/dev/input/event0", O_WRONLY | O_CLOEXEC)) < 0) return 1;
     before = free_kb();
     t0 = mi_ms(); deadline = t0 + seconds * 1e3;
+    if (pipe2(go, O_CLOEXEC)) return 1;
     game = fork();
     if (game == 0) {
         int log;
+        close(go[1]);
+        if (read(go[0], line, 1) < 0) _exit(127); /* until it is counted */
         setpgid(0, 0); /* its own group, to end it whole. No setsid: SDL's console code then takes a terminal, and leaving it hangs the game up */
         snprintf(path, sizeof path, "%s/log.txt", out);
         log = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -212,6 +406,10 @@ static int run(const char *app, const char *job, const char *out, int seconds)
         _exit(127);
     }
     setpgid(game, game);
+    close(go[0]);
+    count_from(game);
+    sample_from(game);
+    close(go[1]);
     pthread_create(&th, NULL, watch, NULL);
     while (alive() && pictures == 0 && mi_ms() - t0 < 15000) usleep(5000); /* the clock starts at the first picture */
     first = pictures > 0;
@@ -232,6 +430,8 @@ static int run(const char *app, const char *job, const char *out, int seconds)
     }
     watching = 0;
     pthread_join(th, NULL);
+    snprintf(path, sizeof path, "%s/places", out);
+    write_places(path);
     for (int i = 0; i < 16; i++) if (down[i]) press(i, 0);
     if (gone) how = "quit"; else if (stopped) how = "stopped"; else if (mi_ms() >= deadline) how = "time";
     kill(-game, SIGTERM);
@@ -244,8 +444,10 @@ static int run(const char *app, const char *job, const char *out, int seconds)
     fprintf(f, "{\"how\": \"%s\", \"status\": %d, \"signal\": %d, \"ms\": %.0f, \"starting_ms\": %.0f, \"saw_pictures\": %d, \"free_kb\": %ld, \"least_free_kb\": %ld, \"sections\": [",
             how, gone && WIFEXITED(status) ? WEXITSTATUS(status) : -1, gone && WIFSIGNALED(status) ? WTERMSIG(status) : 0, mi_ms() - t0, start - t0, first, before, least);
     for (int i = 0, any = 0; i < SECTIONS; i++) if (sec[i].ms > 0)
-        fprintf(f, "%s{\"n\": %d, \"pictures\": %lu, \"ms\": %.0f, \"longest_ms\": %.0f, \"slowest_second\": %.1f}", any++ ? ", " : "", i, sec[i].n, sec[i].ms,
-                sec[i].longest, sec[i].slowest > 0 ? sec[i].slowest - 1 : -1);
+        fprintf(f, "%s{\"n\": %d, \"pictures\": %lu, \"ms\": %.0f, \"longest_ms\": %.0f, \"slowest_second\": %.1f, \"changes\": %lu, "
+                "\"cpu_ms\": %.1f, \"busiest_ms\": %.1f, \"cycles\": %llu, \"instructions\": %llu, \"cycles_own\": %llu, \"l2_misses\": %llu, \"wrong_branches\": %llu}", any++ ? ", " : "", i, sec[i].n, sec[i].ms,
+                sec[i].longest, sec[i].slowest > 0 ? sec[i].slowest - 1 : -1, sec[i].changes, work[i].cpu, work[i].busiest, (unsigned long long)work[i].n[CYCLES],
+                (unsigned long long)work[i].n[INSTRUCTIONS], (unsigned long long)work[i].n[CYCLES_OWN], (unsigned long long)work[i].n[L2_MISSES], (unsigned long long)work[i].n[WRONG_BRANCHES]);
     fprintf(f, "]}\n");
     fclose(f); fclose(s); close(pad);
     return 0;

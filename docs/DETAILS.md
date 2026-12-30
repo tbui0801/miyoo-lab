@@ -65,25 +65,35 @@ work. `compare` shows the change, and with `--limit` fails if a section got heav
     ./miyoo-lab run MyGame.zip --script play.txt --speed
 
 `--speed` guesses how many milliseconds each picture takes on a Mini Plus, by `section` of the script. 16.7 is 60 pictures a
-second, 33 is 30. `heavy` is the one to look at; `worst` shows a stall.
+second, 33 is 30. `heavy` is what 19 of 20 pictures stay under; `worst` shows a stall. `showed` is how many pictures a second the port
+showed, for a section of a second or more. **It is slow**: a script of 3 minutes can take half an hour.
 
 It follows every instruction through a model of the Mini's processor: which instructions can go together, how long results take,
 the caches, slow memory, wrongly guessed branches. The model was fitted to small checks timed on a real Mini Plus
-([speedtest/](../speedtest)). Then it had to guess four game-like ones:
+([speedtest/](../speedtest)); `python3 tests/speed.py` shows them all. Then it was held against games, with the same script on both:
 
-| ns each | Real Mini Plus | Guess |
+| ms of work a picture | Real Mini Plus | Guess |
 |---|---|---|
-| Sorting, a number | 423 | 363 |
-| Blending, a dot | 25.6 | 19.7 |
-| A small interpreter, a step | 27.1 | 31.0 |
-| 3D points | 45.2 | 45.5 |
+| CrossCode, title | 13.9 | 13.9 |
+| CrossCode, the scene after it | 20.9 | 23.3 |
+| CrossCode, last scene | 34.8 | 33.3 |
+| StarCraft 64, tutorial (at 1800 MHz) | 20.0 | 23.2 |
+| Pikmin, standing | 54.0 | 63.3 |
+| Pikmin, walking | 50.0 | 69.7 |
 
-One whole game, a big one in JavaScript, was guessed at 17 ms a picture in its opening scene. The log of a real Mini Plus showed 9 to
-25 ms of game logic, plus drawing, but in other scenes, so that is only a rough agreement. **Loading is guessed far too short**: its
-longest stall was 3 seconds in the guess and 11 on the Miyoo.
+None of these was used to fit the model. Pikmin is the worst: it keeps its game going at 30 steps a second and shows what pictures
+it has time for, so a guess that is a little slow also packs more steps into each picture. For such a game look at `showed`:
+about 10.5 a second walking, and 12.4 to 13.4 on the Miyoo.
 
-What it leaves out: reading the card, the system's own work (SDL 1.2's copying to the screen, sound), waiting for the other
-thread, heat. `python3 tests/speed.py` shows all the checks.
+- **The port's clock goes slower**, by as much as the port does here, so that it does as much for each picture as on a
+  Miyoo. The lab finds the pace itself; `--slow N` sets it.
+- **`tight`** means that the work takes more than 85% of the time each picture has. A real one is late now and then: a part of Sonic
+  Adventure 2 showed a steady 30 a second here and 22 to 26 on the Miyoo.
+- `--mhz 1800` is for a port that raises the processor's clock. The lab does not see that by itself.
+- `--env LAB_PLACES=N` writes what each piece of the port's code cost, after section N of the script, to `places` beside the report,
+  and to `maps` where its libraries were.
+- Left out: reading the card (**loading is guessed far too short**), most of the system's own work, both cores writing to memory
+  at once, heat.
 
 ## On a real Miyoo
 
@@ -96,11 +106,14 @@ thread, heat. `python3 tests/speed.py` shows all the checks.
 `real run` takes the same port, scripts, `--app`, `--add`, `--env`, `--time` and `--out` as `run`. Results go to `lab-out/real/`.
 
 - **Speed is measured, not guessed**, by `section` of the script: pictures a second, the poorest second, and the longest wait
-  between two pictures (a loading pause shows up there). It counts how often the game turns the screen's page. A game that
-  draws without turning pages gets no number.
+  between two pictures (a loading pause shows up there). It counts how often the game turns the screen's page.
+- **Work a picture** is measured with the processor's own counters: ms of the busiest thread (or half of all, if that is more), the
+  system's part, and the waiting, which is left out. A port that raises the clock gets fewer ms for the same work.
+- For a game that never turns pages, a few dots of the screen are watched instead: a picture that changes none of them is missed.
 - **The game's own folder is not used.** The port goes to `MiyooLab/App/<name>` on the card and runs there, with its own saves.
-  They stay for the next run; `--fresh` starts without them. A port with `/mnt/SDCARD/App/<name>` written into it would still
-  use the installed one.
+  They stay for the next run; `--fresh` starts without them. The container always starts without, so
+  use `--fresh` to compare the two, and look at the pictures to see that both were in the same place. A port with
+  `/mnt/SDCARD/App/<name>` written into it would still use the installed one.
 - Checked with StarCraft 64, which keeps its own count: both said 30.0 pictures a second in a mission, and a loading pause of
   2.70 and 2.71 seconds.
 - Only files that changed are sent, so a big ROM travels once.
@@ -147,7 +160,7 @@ thread, heat. `python3 tests/speed.py` shows all the checks.
 
 - **The exact frame rate.** `--speed` is a guess, and only for the Mini Plus. `real run` measures it.
 - How the panel and the speaker look and sound, battery, sleep, heat, overclocking
-- Memory: a Miyoo has 128 MB, and the lab does not hold a port to that (`real run` shows it)
+- What happens when memory runs out. The lab says how much the port used, and warns when a Miyoo has less free, but does not stop it
 - The system around the port: Onion's menus, its game switcher
 - Ports on SDL 2, or on the Miyoo's own graphics and sound libraries (`libmi_*`). SDL 1.2 and `/dev/fb0` work.
 
