@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tests/run.py: the lab tests itself with a small ARM program (tests/hello.c, built into the image)."""
+"""tests/run.py [names]: the lab tests itself with a small ARM program (tests/hello.c, built into the image)."""
 import concurrent.futures, json, os, shutil, struct, subprocess, sys, tempfile, zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -185,6 +185,82 @@ def t_starter_pixels():
     assert 0.5 < s['average_ms'] < 6 and s['pictures'] > 20, s
 
 
+def t_real_app():
+    """onmiyoo/: the waiting screen shows, and B leaves it."""
+    f = os.path.join(T, 'src-lab')
+    shutil.copytree(os.path.join(os.path.dirname(HERE), 'onmiyoo'), f, ignore=shutil.ignore_patterns('build'))
+    b = subprocess.run([os.path.join(os.path.dirname(HERE), 'kit', 'build.sh'), f, 'MiyooLab'], capture_output=True, text=True)
+    assert b.returncode == 0 and 'warning' not in b.stdout + b.stderr, b.stdout + b.stderr
+    shutil.copy(f + '/launch.sh', f + '/build/App/MiyooLab/')
+    r, out, reps = run('realapp', f + '/build', 'wait 1s\nshot waiting\ntap B\nwait 5s\n')
+    assert (0xFF, 0xFF, 0xFF) in colours(pixels(out + '/mini-plus/waiting.png')), 'no text on the waiting screen'
+    assert 'quit by itself, code 0' in r.stdout, r.stdout + r.stderr
+
+
+def t_real():
+    """miyoo-lab real, with a stand-in for ssh: the commands run here, on a pretend card, and a small script is the Miyoo's app."""
+    card, tmp, bin_ = [os.path.join(T, 'real-' + n) for n in ('card', 'tmp', 'bin')]
+    os.makedirs(card + '/App/MiyooLab'); os.makedirs(tmp); os.makedirs(bin_)
+    open(bin_ + '/ssh', 'w').write("""#!/usr/bin/env python3
+import os, subprocess, sys
+if '-O' in sys.argv: sys.exit(0)
+c = sys.argv[-1].replace('/mnt/SDCARD', os.environ['FAKE_CARD']).replace('/tmp/miyoo-lab', os.environ['FAKE_TMP'])
+sys.exit(subprocess.run(['sh', '-c', c]).returncode)
+""")
+    open(bin_ + '/md5sum', 'w').write("""#!/usr/bin/env python3
+import hashlib, sys
+for p in sys.argv[1:]: print(hashlib.md5(open(p, 'rb').read()).hexdigest() + '  ' + p)
+""")
+    open(T + '/miyoo.py', 'w').write("""
+import json, os, struct, sys, time
+card, tmp = sys.argv[1:]
+open(tmp + '/pid', 'w').write(str(os.getpid()))
+while True:
+    time.sleep(.05)
+    if not os.path.exists(tmp + '/job'): continue
+    name, seconds = open(tmp + '/job').read().split('\\n')[:2]
+    app, out = card + '/MiyooLab/App/' + name, card + '/MiyooLab/out'
+    os.makedirs(out, exist_ok=True)
+    script, how = open(tmp + '/script').read(), open(app + '/how').read()
+    open(out + '/log.txt', 'w').write(open(tmp + '/env').read() + script)
+    if 'shot a' in script: open(out + '/a.ppm', 'wb').write(b'P6\\n2 1\\n255\\n' + bytes((1, 2, 3, 4, 5, 6)))
+    json.dump({'how': how, 'status': 139 if how == 'quit' else -1, 'signal': 0, 'ms': 5000, 'starting_ms': 900, 'saw_pictures': 1, 'free_kb': 70000, 'least_free_kb': 50000,
+               'sections': [{'n': 1, 'pictures': 60, 'ms': 2000, 'longest_ms': 70, 'slowest_second': 28.5}]}, open(out + '/stats', 'w'))
+    os.remove(tmp + '/job'); open(tmp + '/done', 'w').close()
+""")
+    for n in ('ssh', 'md5sum'):
+        os.chmod(bin_ + '/' + n, 0o755)
+    env = dict(os.environ, PATH=bin_ + ':' + os.environ['PATH'], FAKE_CARD=card, FAKE_TMP=tmp, XDG_CONFIG_HOME=T + '/config', MIYOO_HOST='pretend')
+    a = app('My Game')
+    open(a + '/how', 'w').write('script')
+    s = T + '/real.txt'
+    open(s, 'w').write('section fight\ntap A\nshot a\n')
+    go = lambda *w: subprocess.run([sys.executable, LAB, 'real', *w], capture_output=True, text=True, env=env, cwd=T)
+    p = subprocess.Popen([sys.executable, T + '/miyoo.py', card, tmp])
+    try:
+        r = go('run', a, '--script', s, '--env', 'X=a b', '--out', T + '/real-out')
+        assert r.returncode == 0 and 'PASS' in r.stdout and 'fight' in r.stdout and '28.5' in r.stdout and 'sending' in r.stdout, r.stdout + r.stderr
+        assert pixels(T + '/real-out/real/a.png')[2](1, 0) == (4, 5, 6)
+        log = open(T + '/real-out/real/log.txt').read()
+        assert 'X=a b\n' in log and 'down 4' in log and 'section 1' in log, log
+        there = card + '/MiyooLab/App/My Game'
+        open(there + '/save', 'w').write('mine')
+        r = go('run', a, '--script', s, '--out', T + '/real-out')
+        assert r.returncode == 0 and 'sending' not in r.stdout and os.path.exists(there + '/save'), 'sent again, or the save is gone: ' + r.stdout
+        open(a + '/how', 'w').write('quit')
+        r = go('run', a, '--script', s, '--out', T + '/real-out', '--fresh')
+        assert r.returncode == 1 and 'SIGSEGV' in r.stdout and not os.path.exists(there + '/save'), r.stdout + r.stderr
+        open(s, 'w').write('tap POWER\n')
+        r = go('run', a, '--script', s)
+        assert r.returncode == 1 and 'POWER' in r.stderr, r.stderr
+        r = go('info')
+        assert r.returncode == 0 and 'open and waiting' in r.stdout, r.stdout + r.stderr
+        r = go('remove')
+        assert r.returncode == 0 and not os.path.exists(card + '/MiyooLab') and not os.path.exists(card + '/App/MiyooLab') and os.path.exists(card + '/App'), r.stdout + r.stderr
+    finally:
+        p.kill(); p.wait()
+
+
 def t_bad_scripts():
     for bad, say in (('tap Q\n', 'no button'), ('wait 5\n', 'not a time'), ('repeat 2\ntap A\n', 'without its end'), ('shot a\nshot a\n', 'one name'), ('jump\n', 'do not understand')):
         r, out, reps = run('bad', T, bad)
@@ -197,7 +273,7 @@ try:
         sys.exit('no image: miyoo-lab build\n' + b.stderr.decode())
     open(T + '/hello', 'wb').write(b.stdout)
     os.chmod(T + '/hello', 0o755)
-    tests = {k[2:]: v for k, v in list(globals().items()) if k.startswith('t_')}
+    tests = {k[2:]: v for k, v in list(globals().items()) if k.startswith('t_') and (not sys.argv[1:] or k[2:] in sys.argv[1:])}
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         for n, j in {n: pool.submit(f) for n, f in tests.items()}.items():

@@ -5,6 +5,7 @@
   miyoo-lab compare <old report.json> <new report.json>
   miyoo-lab front <picture.png> [--device mini-flip] [--held A+RIGHT]
   miyoo-lab devices
+  miyoo-lab real setup | info | shot | run <port> | remove    (on your own Miyoo, over wifi)
 
 <port> is a release zip, a folder with the card's layout (App/<Name>/launch.sh in it), or the app's own folder.
 """
@@ -13,7 +14,7 @@ import argparse, concurrent.futures, json, os, re, shutil, struct, subprocess, s
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import front
+import front, real
 
 IMAGE = 'miyoo-lab'
 BUTTONS = 'UP DOWN LEFT RIGHT A B X Y L1 R1 L2 R2 SELECT START MENU POWER'.split()
@@ -150,13 +151,7 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
         card, lab = os.path.join(tmp, 'card'), os.path.join(tmp, 'lab')
         os.makedirs(card); os.makedirs(os.path.join(lab, 'out'))
         app = lay_card(args.port, card, args.app)
-        for a in args.add:
-            src, _, dst = a.partition(':')
-            to = os.path.realpath(os.path.join(card, dst.lstrip('/')))
-            if not dst or not to.startswith(os.path.realpath(card) + os.sep):
-                fail('--add takes <file or folder>:<path on the card>')
-            os.makedirs(os.path.dirname(to), exist_ok=True)
-            shutil.copytree(src, to, dirs_exist_ok=True) if os.path.isdir(src) else shutil.copy2(src, to)
+        add_files(card, args.add)
         json.dump({'app': '/mnt/SDCARD/' + app, 'device': dev, 'time': args.time, 'rotate': not args.no_rotate,
                    'env': dict(e.split('=', 1) for e in args.env), 'may_quit': may_quit,
                    'count': args.count or args.speed, 'speed': args.speed, 'sections': sections}, open(os.path.join(lab, 'job.json'), 'w'))
@@ -196,6 +191,74 @@ def run_one(args, dev_id, dev, script, shots, may_quit, sections):
         return rep
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def add_files(card, adds):
+    for a in adds:
+        src, _, dst = a.partition(':')
+        to = os.path.realpath(os.path.join(card, dst.lstrip('/')))
+        if not dst or not to.startswith(os.path.realpath(card) + os.sep):
+            fail('--add takes <file or folder>:<path on the card>')
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        shutil.copytree(src, to, dirs_exist_ok=True) if os.path.isdir(src) else shutil.copy2(src, to)
+
+
+def run_real(args):
+    """miyoo-lab real ...; gives the exit code."""
+    if args.what == 'run':
+        if not os.path.exists(args.port):
+            fail('no ' + args.port)
+        script, shots, may_quit, sections = compile_script(open(args.script).read() if args.script else 'wait 10s\nshot screen\n', args.script or 'script')
+        if any(l in ('down 15', 'up 15') for l in script.splitlines()):
+            fail('POWER is not pressed on a real Miyoo; "poweroff" ends the port the way the system does')
+        for e in args.env:
+            if not re.fullmatch(r'\w+=[^\n]{0,200}', e):
+                fail('--env takes NAME=VALUE')
+    m = None
+    try:
+        m = real.Miyoo(args.host)
+        if args.what == 'setup':
+            real.setup(m)
+        elif args.what == 'info':
+            real.info(m)
+        elif args.what == 'remove':
+            real.remove(m)
+        elif args.what == 'shot':
+            with tempfile.NamedTemporaryFile(suffix='.ppm') as f:
+                f.write(real.screen(m)); f.flush()
+                png(f.name, args.picture)
+            print(args.picture)
+        else:
+            out = os.path.join(os.path.abspath(args.out), 'real')
+            os.makedirs(out, exist_ok=True)
+            for n in [s + '.png' for s in shots] + ['log.txt', 'report.json']:
+                if os.path.exists(os.path.join(out, n)):
+                    os.remove(os.path.join(out, n))
+            with tempfile.TemporaryDirectory() as tmp:
+                card = os.path.join(tmp, 'card')
+                os.makedirs(card)
+                app = lay_card(args.port, card, args.app)
+                add_files(card, args.add)
+                st, log, pics = real.run(m, os.path.join(card, app), script, args.env, args.time, args.fresh)
+                got = [s for s in shots if pics.get(s, b'')[:2] == b'P6']
+                for s in got:
+                    with open(os.path.join(tmp, 'p.ppm'), 'wb') as f:
+                        f.write(pics[s])
+                    png(os.path.join(tmp, 'p.ppm'), os.path.join(out, s + '.png'))
+            rep = real.report(st, sections, shots, got, may_quit, args.time)
+            open(os.path.join(out, 'log.txt'), 'wb').write(log)
+            json.dump(rep, open(os.path.join(out, 'report.json'), 'w'), indent=1)
+            real.show(rep)
+            print('results: ' + out)
+            return 1 if rep['problems'] else 0
+    except real.Problem as e:
+        fail(str(e))
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if m:
+            m.close()
+    return 0
 
 
 def show(dev_id, rep):
@@ -282,7 +345,26 @@ def main():
     r.add_argument('--keep', action='store_true', help='keep the app folder as the run left it (saves, logs)')
     r.add_argument('--no-front', action='store_true', help='only the screens, without the pictures of the whole console')
     r.add_argument('--no-rotate', action='store_true', help="the system's SDL turns the picture itself (MinUI)")
+    e = sub.add_parser('real', help='the same on your own Miyoo, over wifi (Onion, with SSH on)')
+    what = e.add_subparsers(dest='what', required=True)
+    for n, h in (('setup', 'put the Miyoo Lab app on its card'), ('info', 'what it is and whether it is ready'), ('shot', 'a picture of its screen now'),
+                 ('run', 'run a port there'), ('remove', 'take Miyoo Lab, and the games it was sent, off the card')):
+        w = what.add_parser(n, help=h)
+        w.add_argument('--host', help='its IP address (remembered; or MIYOO_HOST)')
+        if n == 'shot':
+            w.add_argument('picture', nargs='?', default='miyoo.png')
+        if n == 'run':
+            w.add_argument('port')
+            w.add_argument('--script', help='what to press, as for run')
+            w.add_argument('--app', help='App/<this>, when the card has several')
+            w.add_argument('--add', action='append', default=[], metavar='FILE:PATH', help='put a file on the card, as your ROM')
+            w.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
+            w.add_argument('--time', type=int, default=120, help='seconds a run may take (default 120)')
+            w.add_argument('--out', default='lab-out', help='where the results go (default ./lab-out)')
+            w.add_argument('--fresh', action='store_true', help='without the saves of earlier runs')
     args = ap.parse_args()
+    if args.cmd == 'real':
+        sys.exit(run_real(args))
     known = devices()
     if args.cmd == 'devices':
         for k, d in known.items():

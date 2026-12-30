@@ -85,6 +85,35 @@ longest stall was 3 seconds in the guess and 11 on the Miyoo.
 What it leaves out: reading the card, the system's own work (SDL 1.2's copying to the screen, sound), waiting for the other
 thread, heat. `python3 tests/speed.py` shows all the checks.
 
+## On a real Miyoo
+
+    ./miyoo-lab real setup              puts the Miyoo Lab app on the card (again after an update of the lab)
+    ./miyoo-lab real info               which Miyoo it is, and whether the app is open
+    ./miyoo-lab real shot now.png       a picture of its screen, whatever is running
+    ./miyoo-lab real run MyGame.zip --script play.txt --add my.rom:App/MyGame/rom.z64
+    ./miyoo-lab real remove             takes the app, and every game it was sent, off the card
+
+`real run` takes the same port, scripts, `--app`, `--add`, `--env`, `--time` and `--out` as `run`. Results go to `lab-out/real/`.
+
+- **Speed is measured, not guessed**, by `section` of the script: pictures a second, the poorest second, and the longest wait
+  between two pictures (a loading pause shows up there). It counts how often the game turns the screen's page. A game that
+  draws without turning pages gets no number.
+- **The game's own folder is not used.** The port goes to `MiyooLab/App/<name>` on the card and runs there, with its own saves.
+  They stay for the next run; `--fresh` starts without them. A port with `/mnt/SDCARD/App/<name>` written into it would still
+  use the installed one.
+- Checked with StarCraft 64, which keeps its own count: both said 30.0 pictures a second in a mission, and a loading pause of
+  2.70 and 2.71 seconds.
+- Only files that changed are sent, so a big ROM travels once.
+- Buttons are pressed as if by hand, and only while a run is going. Do not press any yourself meanwhile; while
+  the script holds one, the real ones are off. MENU does what
+  Onion makes it do. POWER is refused; `poweroff` ends the port the way the system does, with 5 seconds to save.
+- Ctrl-C on the computer stops the run. The app leaves by itself after half an hour without work.
+- Taking a picture writes a megabyte to the card, which can cost a moment. Keep a `shot` out of the section you time.
+- It needs SSH as Onion has it: user `onion`, port 22. It tries Onion's own password; put yours in `MIYOO_PASSWORD`. That
+  password is known to everybody, so use this at home only and turn SSH off afterwards.
+- `--host`, or `MIYOO_HOST`, says which Miyoo. The last one is kept in `~/.config/miyoo-lab`.
+- No sound is recorded. The Mini and the Mini v4 without wifi cannot do this.
+
 ## What it finds
 
 - Crashes, and ports that quit or never show a picture
@@ -96,9 +125,9 @@ thread, heat. `python3 tests/speed.py` shows all the checks.
 
 ## What it cannot tell
 
-- **The exact frame rate.** `--speed` is a guess, and only for the Mini Plus.
+- **The exact frame rate.** `--speed` is a guess, and only for the Mini Plus. `real run` measures it.
 - How the panel and the speaker look and sound, battery, sleep, heat, overclocking
-- Memory: a Miyoo has 128 MB, and the lab does not hold a port to that
+- Memory: a Miyoo has 128 MB, and the lab does not hold a port to that (`real run` shows it)
 - The system around the port: Onion's menus, its game switcher
 - Ports on SDL 2, or on the Miyoo's own graphics and sound libraries (`libmi_*`). SDL 1.2 and `/dev/fb0` work.
 
@@ -116,6 +145,7 @@ The container holds the Miyoo's C library version, screen size and device files.
 - `speedtest/`: the program that timed a real Mini Plus, and its results
 - `kit/`, `starters/`: for making games, see [the porting guide](PORTING.md)
 - `src/execarm.c`: loaded into the container's shell, so that starting an ARM program starts it in qemu
+- `real.py`, `onmiyoo/`: the runs on a real Miyoo, and the app that stays on its card
 - `src/inside.py`: sets up the device's files and checks the programs
 - `front.py`: draws the console (no photo in it)
 - `tests/run.py`: the lab's own tests, with a small ARM program
@@ -124,5 +154,5 @@ A new device is a file in `devices/`.
 
 ## Tests
 
-    python3 tests/run.py
+    python3 tests/run.py            all of them, or the ones you name
     python3 tests/speed.py

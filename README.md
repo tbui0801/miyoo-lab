@@ -64,7 +64,33 @@ Buttons that are held during a `shot` light up in the picture.
 | Record the sound | Run Onion's menus |
 | Guess how fast it runs (`--speed`) | Run SDL 2 games |
 
-Try your game on a real Miyoo before you share it.
+Try your game on a real Miyoo before you share it. The lab can do that too:
+
+## Run it on your own Miyoo
+
+For a Miyoo with wifi and [Onion](https://github.com/OnionUI/Onion), such as the Mini Plus.
+
+**1. On the Miyoo:** join the same wifi as your computer, then turn on **SSH** in Apps > Tweaks > Network. The IP address is
+shown there too.
+
+**2. On your computer** (use your Miyoo's address; it is remembered)
+
+```
+./miyoo-lab real setup --host 192.168.1.42
+```
+
+**3. On the Miyoo:** open Apps > **Miyoo Lab** and leave it there. Plug in the charger.
+
+**4. Run your game**, with the same scripts as before:
+
+```
+./miyoo-lab real run MyGame.zip --script play.txt
+```
+
+It plays on the Miyoo's screen while you watch. You get the pictures, the log, crashes, the memory it needed and its **real
+speed**. Your installed games and their saves are not touched. Turn SSH off when you are done.
+
+[More about real runs](docs/DETAILS.md#on-a-real-miyoo)
 
 ## Make or port a game
 

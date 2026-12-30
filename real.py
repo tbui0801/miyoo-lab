@@ -1,0 +1,229 @@
+"""real.py: miyoo-lab real ...: the same runs on a real Miyoo with wifi, over SSH. Onion has the SSH server (Apps > Tweaks >
+Network). onmiyoo/ is the app that stays on the card and does the work there. Games are run from MiyooLab/ on the card, never
+from App/, so the installed ones and their saves are not touched."""
+import hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CARD, TMP = '/mnt/SDCARD', '/tmp/miyoo-lab'
+LAB = CARD + '/MiyooLab'
+AGENT = CARD + '/App/MiyooLab'
+CONFIG = os.path.join(os.path.expanduser(os.environ.get('XDG_CONFIG_HOME', '~/.config')), 'miyoo-lab')
+
+
+class Problem(Exception):
+    pass
+
+
+class Miyoo:
+    def __init__(self, host):
+        saved = os.path.join(CONFIG, 'host')
+        self.host = host or os.environ.get('MIYOO_HOST') or (open(saved).read().strip() if os.path.exists(saved) else '')
+        if not self.host:
+            raise Problem('which Miyoo? --host <its IP address> (Onion shows it in Apps > Tweaks > Network)')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]*', self.host):
+            raise Problem('"%s" is not an address' % self.host)
+        os.makedirs(CONFIG, exist_ok=True)
+        self.tmp = tempfile.mkdtemp(prefix='ml-', dir='/tmp')  # a short path: the shared connection's socket goes here
+        ask = os.path.join(self.tmp, 'ask')
+        with open(ask, 'w') as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$MIYOO_PASSWORD"\n')
+        os.chmod(ask, 0o700)
+        self.env = dict(os.environ, SSH_ASKPASS=ask, SSH_ASKPASS_REQUIRE='force', DISPLAY=os.environ.get('DISPLAY', ':0'))
+        self.env.setdefault('MIYOO_PASSWORD', 'onion')  # Onion's own
+        self.ssh = ['ssh', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + os.path.join(CONFIG, 'known_hosts'),
+                    '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'LogLevel=ERROR',
+                    '-o', 'ControlMaster=auto', '-o', 'ControlPath=' + os.path.join(self.tmp, 's'), '-o', 'ControlPersist=60', 'onion@' + self.host]
+        self.do('true')
+        with open(saved, 'w') as f:
+            f.write(self.host + '\n')
+
+    def do(self, command, data=None, ok=(0,), timeout=600):
+        """Runs a command there; gives what it printed, as bytes."""
+        try:
+            r = subprocess.run(self.ssh + [command], input=data if data is not None else b'', capture_output=True, env=self.env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Problem('the Miyoo stopped answering')
+        if r.returncode == 255:
+            raise Problem('no connection to %s: %s\nIs it awake, on this wifi, with SSH on (Apps > Tweaks > Network)? '
+                          'A password of your own goes in MIYOO_PASSWORD.' % (self.host, r.stderr.decode(errors='replace').strip()))
+        if r.returncode not in ok:
+            raise Problem('on the Miyoo: %s' % (r.stderr or r.stdout).decode(errors='replace').strip()[-800:])
+        return r.stdout
+
+    def close(self):
+        subprocess.run(self.ssh[:-1] + ['-O', 'exit', self.ssh[-1]], capture_output=True, env=self.env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def send(self, folder, to):
+        """Makes the folder there like the one here: only files that differ travel, and files only there stay."""
+        mine = {}
+        for d, _, names in os.walk(folder):
+            for n in names:
+                p = os.path.join(d, n)
+                if n != '.DS_Store' and not n.startswith('._') and os.path.isfile(p):
+                    mine[os.path.relpath(p, folder)] = p
+        there = {}
+        for l in self.do('mkdir -p %s && cd %s && find . -type f -exec md5sum {} +' % ((shlex.quote(to),) * 2)).decode(errors='replace').splitlines():
+            m = re.match(r'([0-9a-f]{32})\s+\*?\./(.+)', l)
+            if m:
+                there[m[2]] = m[1]
+        new = [n for n, p in sorted(mine.items()) if there.get(n) != md5(p)]
+        if new:
+            size = sum(os.path.getsize(mine[n]) for n in new)
+            free = int(self.do("df -k %s | tail -1 | awk '{print $4}'" % CARD).split()[0]) * 1024
+            if size > free - (50 << 20):
+                raise Problem('not enough room on the card')
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode='w', format=tarfile.GNU_FORMAT) as t:
+                for n in new:
+                    t.add(mine[n], n, recursive=False)
+            print('sending %d file%s, %.1f MB' % (len(new), '' if len(new) == 1 else 's', size / 1e6), flush=True)
+            self.do('cd %s && tar xf - && sync' % shlex.quote(to), b.getvalue(), timeout=1800)
+
+    def waiting(self):
+        return self.do('[ -f %s/pid ] && kill -0 "$(cat %s/pid)" 2>/dev/null && [ ! -f %s/job ] && echo yes; true' % (TMP, TMP, TMP)).strip() == b'yes'
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def setup(m):
+    r = subprocess.run([os.path.join(HERE, 'kit', 'build.sh'), os.path.join(HERE, 'onmiyoo'), 'MiyooLab'], capture_output=True, text=True)
+    if r.returncode:
+        raise Problem('could not build the Miyoo Lab app (is Docker running?):\n' + (r.stdout + r.stderr)[-1500:])
+    app = os.path.join(HERE, 'onmiyoo', 'build', 'App', 'MiyooLab')
+    shutil.copy(os.path.join(HERE, 'onmiyoo', 'launch.sh'), app)
+    m.send(app, AGENT)
+    print('Miyoo Lab is on the card. On the Miyoo: open Apps > Miyoo Lab, and leave it there.')
+
+
+def info(m):
+    t = m.do('echo "model=$(cat /tmp/deviceModel 2>/dev/null)"; echo "onion=$(cat %s/.tmp_update/onionVersion/version.txt 2>/dev/null)"; '
+             'echo "memory=$(grep MemAvailable /proc/meminfo 2>/dev/null | tr -dc 0-9)"; echo "card=$(df -k %s | tail -1 | awk \'{print $4}\')"; '
+             '[ -x %s/game ] && echo app=yes; true' % (CARD, CARD, AGENT)).decode(errors='replace')
+    v = dict(l.split('=', 1) for l in t.splitlines() if '=' in l)
+    names = {'283': 'Miyoo Mini', '285': 'Miyoo Mini Flip', '354': 'Miyoo Mini Plus'}
+    print('%s, Onion %s' % (names.get(v['model'], 'model ' + (v['model'] or 'unknown')), v['onion'] or 'not found'))
+    print('free memory %d MB, free on the card %.1f GB' % (int(v['memory'] or 0) // 1024, int(v['card'] or 0) / 1048576))
+    print('Miyoo Lab app: ' + ('open and waiting' if m.waiting() else 'installed; open it with Apps > Miyoo Lab' if 'app' in v else 'not there yet: miyoo-lab real setup'))
+
+
+def screen(m):
+    d = m.do('[ -x %s/game ] || { echo "no Miyoo Lab app yet: miyoo-lab real setup" >&2; exit 3; }; %s/game shot' % (AGENT, AGENT))
+    if d[:2] != b'P6':
+        raise Problem('no picture came back')
+    return d
+
+
+def remove(m):
+    m.do('rm -rf %s %s %s' % (AGENT, LAB, TMP))
+    print('Miyoo Lab and the games it was sent are off the card.')
+
+
+def run(m, app_dir, script, env, seconds, fresh, stop_check=None):
+    """Sends the app's folder, runs it with the script (miyoo-lab's plain steps); gives stats, log and pictures (name: ppm)."""
+    name = os.path.basename(app_dir)
+    if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9 ._-]*', name):
+        raise Problem('the app\'s folder name may have letters, digits, spaces, . _ and - only: "%s"' % name)
+    there = LAB + '/App/' + name
+    if not m.waiting():
+        print('On the Miyoo: open Apps > Miyoo Lab (not there? miyoo-lab real setup). Waiting for it ...', flush=True)
+        until = time.time() + 300
+        while not m.waiting():
+            if time.time() > until:
+                raise Problem('the Miyoo Lab app did not open')
+            time.sleep(2)
+    if fresh:
+        m.do('rm -rf ' + shlex.quote(there))
+    m.send(app_dir, there)
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode='w', format=tarfile.GNU_FORMAT) as t:
+        for n, text in (('script', script), ('env', ''.join(e + '\n' for e in env)), ('job.new', '%s\n%d\n' % (name, seconds))):
+            i = tarfile.TarInfo(n)
+            i.size = len(text.encode())
+            t.addfile(i, io.BytesIO(text.encode()))
+    m.do('cd %s && rm -f done stop && tar xf - && mv job.new job' % TMP, b.getvalue())
+    print('running on the Miyoo ...', flush=True)
+    until = time.time() + seconds + 60
+    try:
+        while True:
+            s = m.do('[ -f %s/done ] && echo done; [ -f %s/pid ] && kill -0 "$(cat %s/pid)" 2>/dev/null && echo open; true' % (TMP, TMP, TMP)).split()
+            if b'done' in s:
+                break
+            if b'open' not in s:
+                raise Problem('the Miyoo Lab app was closed during the run')
+            if time.time() > until:
+                raise Problem('the run did not come to an end')
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print('stopping it ...', flush=True)
+        m.do(': > %s/stop' % TMP)
+        raise
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(m.do('cd %s/out && tar cf - .' % LAB))) as t:
+        for i in t:
+            if i.isfile():
+                files[os.path.basename(i.name)] = t.extractfile(i).read()
+    if 'stats' not in files:
+        raise Problem('the run left no results: ' + m.do('tail -5 %s/run.log' % AGENT).decode(errors='replace'))
+    return json.loads(files['stats']), files.get('log.txt', b''), {n[:-4]: d for n, d in files.items() if n.endswith('.ppm')}
+
+
+def report(st, sections, shots, got, may_quit, seconds):
+    """report.json, in the shape the container's runs have."""
+    problems, notes, how = [], [], st['how']
+    sig = st['signal'] or (st['status'] - 128 if st['status'] > 128 else 0)
+    if how == 'script':
+        ended = 'ran to the end of the script'
+    elif how == 'poweroff':
+        ended = 'quit at the power off'
+    elif how == 'deaf':
+        ended = 'did not quit at the power off'
+        problems.append('it did not quit within 5 s of the power off: Onion would have killed it')
+    elif how == 'time':
+        ended = 'still running after %d s (stopped)' % seconds
+        problems.append('the script did not finish in %d s; --time gives it longer' % seconds)
+    elif how == 'stopped':
+        ended = 'stopped by hand'
+        problems.append('it was stopped before the script was through')
+    elif sig:
+        ended = 'stopped by signal %d (%s)' % (sig, signal.Signals(sig).name if sig in signal.Signals._value2member_map_ else '?')
+        problems.append('it crashed: ' + ended)
+    else:
+        ended = 'quit by itself, code %d' % st['status']
+        if st['status'] or not may_quit:
+            problems.append('it quit with code %d' % st['status'] if st['status'] else 'it quit before the script was through')
+    missing = [s for s in shots if s not in got]
+    if missing:
+        problems.append('pictures not taken: ' + ', '.join(missing))
+    if not st['saw_pictures']:
+        notes.append('it does not turn screen pages, so its pictures a second cannot be told')
+    names, speed = ['(start)'] + sections, {}
+    for s in st['sections'] if st['saw_pictures'] else []:
+        if s['ms'] >= 500:
+            speed[names[s['n']]] = {'pictures': s['pictures'], 'seconds': round(s['ms'] / 1000, 1), 'a_second': round(s['pictures'] * 1000 / s['ms'], 1),
+                                    'slowest_second': s['slowest_second'] if s['slowest_second'] >= 0 else None, 'longest_ms': s['longest_ms']}
+    return {'device': 'a real Miyoo', 'ended': ended, 'problems': problems, 'notes': notes, 'seconds': round(st['ms'] / 1000, 1), 'pictures': got,
+            'stats': {'real_speed': speed, 'starting_ms': st['starting_ms'], 'free_kb': st['free_kb'], 'least_free_kb': st['least_free_kb']}}
+
+
+def show(rep):
+    st = rep['stats']
+    print('%s  %s' % ('FAIL' if rep['problems'] else 'PASS', rep['device']))
+    print('      %s, after %s s' % (rep['ended'], rep['seconds']))
+    if st['real_speed']:
+        print('      measured:                          pictures a second   slowest second   longest wait')
+        for n, w in st['real_speed'].items():
+            low = '-' if w['slowest_second'] is None else '%.1f' % w['slowest_second']
+            print('        %-34s %15.1f %16s %11d ms' % (n, w['a_second'], low, w['longest_ms']))
+    if st['free_kb'] > 0:
+        print('      memory: %d MB free before, %d MB at the least' % (st['free_kb'] // 1024, st['least_free_kb'] // 1024))
+    for p in rep['problems']:
+        print('      problem: ' + p)
+    for n in rep['notes']:
+        print('      note: ' + n)
