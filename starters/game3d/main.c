@@ -50,7 +50,6 @@ int main(void)
     static d3_vec trees[TREES], coins[COINS];
     static uint8_t taken[COINS];
     if (!mi_start(W, H) || !d3_start(W, H)) return 1;
-    d2_target(mi_pixels(), W, H);
     d2_image pictures[4] = { d2_load("assets/ground.tga"), d2_load("assets/tree.tga"), d2_load("assets/house.tga"), d2_load("assets/coin.tga") };
     d3_texture t[4];
     for (int i = 0; i < 4; i++) t[i] = d3_make_texture(&pictures[i]);
@@ -115,8 +114,10 @@ int main(void)
 
         char s[64];
         snprintf(s, sizeof s, found == COINS ? "ALL %d COINS!" : "COINS %d/%d", found, COINS);
-        d2_text(s, 9, 9, 2, 0x203040); d2_text(s, 8, 8, 2, found == COINS ? 0xFFD23F : 0xFFFFFF);
-        if (show_speed) { snprintf(s, sizeof s, "%d TRIANGLES  %d.%d MS", d3_drawn, (int)mi_busy, (int)(mi_busy * 10) % 10); d2_text(s, 8, H - 14, 1, 0xFFFFFF); }
+        /* the words go on a finer picture over the game's: small letters are hard to read at 320x240 */
+        d2_layer(mi_sharp(12, 42), W * 2, H * 2);
+        d2_text(s, 18, 18, 3, 0x203040); d2_text(s, 16, 16, 3, found == COINS ? 0xFFD23F : 0xFFFFFF);
+        if (show_speed) { snprintf(s, sizeof s, "%d TRIANGLES  %d.%d MS", d3_drawn, (int)mi_busy, (int)(mi_busy * 10) % 10); mi_sharp(H * 2 - 30, H * 2); d2_text(s, 16, H * 2 - 26, 2, 0xFFFFFF); }
     }
     mi_stop();
 }

@@ -98,14 +98,18 @@ int main(void)
 
         char s[48];
         snprintf(s, sizeof s, "COINS %d/%d  BEST %d", coins, all_coins, save.most_coins);
-        d2_rect(0, 0, W, 22, 0x80102030);
-        d2_text(s, 8, 4, 2, 0xFFFFFF);
+        /* the words go on a finer picture over the game's: small letters are hard to read at 320x240 */
+        d2_layer(mi_sharp(0, 36), W * 2, H * 2);
+        d2_rect(0, 0, W * 2, 36, 0x80102030);
+        d2_text(s, 16, 8, 3, 0xFFFFFF);
         const char *big = won ? "YOU MADE IT!" : paused ? "PAUSED" : NULL;
         if (big) {
-            d2_rect(40, 90, 240, 56, 0xC0102030);
-            d2_text(big, (W - d2_text_width(big, 3)) / 2, 98, 3, 0xFFD23F);
-            if (won) d2_text("A: AGAIN", (W - d2_text_width("A: AGAIN", 2)) / 2, 126, 2, 0xFFFFFF);
+            mi_sharp(180, 292);
+            d2_rect(80, 180, 480, 112, 0xC0102030);
+            d2_text(big, W - d2_text_width(big, 5) / 2, 198, 5, 0xFFD23F);
+            if (won) d2_text("A: AGAIN", W - d2_text_width("A: AGAIN", 3) / 2, 252, 3, 0xFFFFFF);
         }
+        d2_target(mi_pixels(), W, H);
     }
     mi_stop();
 }

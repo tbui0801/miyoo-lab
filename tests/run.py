@@ -176,6 +176,8 @@ def t_starter_3d():
     assert a[2](630, 40) == (0xA8, 0xD4, 0xF0), 'no sky at the top'
     assert len(colours(a)) > 300, len(colours(a))
     assert sum(a[2](x, 300) != b[2](x, 300) for x in range(0, 640, 4)) > 40, 'it did not turn'
+    fine = lambda x0, x1, y0, y1: sum(len({a[2](x + i, y + j) for i in (0, 1) for j in (0, 1)}) > 1 for y in range(y0, y1, 2) for x in range(x0, x1, 2))
+    assert fine(16, 200, 16, 42) > 50 and fine(100, 500, 200, 400) == 0, 'the text should be finer than the world: %d, %d' % (fine(16, 200, 16, 42), fine(100, 500, 200, 400))
 
 
 def t_starter_pixels():

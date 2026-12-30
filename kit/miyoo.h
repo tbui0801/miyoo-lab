@@ -19,6 +19,11 @@ enum {
 int mi_start(int w, int h);
 /* The picture: w x h dots, 0x00RRGGBB, row by row. It keeps what you drew. */
 uint32_t *mi_pixels(void);
+/* Text you can read: a second picture, twice as fine as the game's (640x480 for a game of 320x240), that lies over it. Gives its
+ * first dot; it is 2w x 2h dots, 0xAARRGGBB: top byte 0 is see-through, 255 solid. The rows from .. to - 1 come cleared and are shown
+ * with the next mi_frame, once: ask again for each picture. Only those rows cost anything, so keep to where text is. NULL if the
+ * game's picture is larger than 320x240, which needs no such thing. With draw2d.h: d2_layer(mi_sharp(0, 40), 640, 480). */
+uint32_t *mi_sharp(int from, int to);
 /* Shows the picture, waits for its time, reads the buttons. fps: 60, 30, 20 or 15 (the screen shows 60 a second, so others
  * stutter). 0: time to quit: MENU was held for a second, or the Miyoo is switching off. Then save and call mi_stop. */
 int mi_frame(int fps);
@@ -26,6 +31,11 @@ void mi_stop(void);
 
 /* Buttons, as of the last mi_frame. MI_POWER in mi_pressed: the Miyoo is about to sleep and may never wake: save now. */
 extern uint32_t mi_held, mi_pressed, mi_released;
+
+/* A faster processor (it has 1200 MHz), for a game that needs it. mhz 0: what suits the model, 1800 on a Mini Plus and 1500 on the
+ * others. Gives the MHz it has now, or 0 if it was left alone. It is set again after a sleep and put back by mi_stop. It costs
+ * battery and warmth, and a few machines may not bear it: MIYOO_CPUCLOCK=1200 in launch.sh sets another, 0 leaves it alone. */
+int mi_boost(int mhz);
 
 double mi_ms(void);        /* a clock, in milliseconds */
 extern float mi_busy;      /* how long the last picture took to make, in ms: keep it under 16 for 60 a second, 33 for 30 */

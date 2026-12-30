@@ -4,8 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 static uint32_t *to;
-static int tw, th;
-void d2_target(uint32_t *px, int w, int h) { to = px; tw = w; th = h; }
+static int tw, th, layer;
+void d2_target(uint32_t *px, int w, int h) { to = px; tw = w; th = h; layer = 0; }
+void d2_layer(uint32_t *px, int w, int h) { d2_target(px, w, h); layer = 1; }
 
 d2_image d2_load(const char *path)
 {
@@ -35,10 +36,17 @@ static inline uint32_t mix(uint32_t under, uint32_t c, uint32_t a) /* a: 0 to 25
     const uint32_t rb = ((c & 0xFF00FF) * a + (under & 0xFF00FF) * (256 - a)) >> 8, g = ((c & 0xFF00) * a + (under & 0xFF00) * (256 - a)) >> 8;
     return (rb & 0xFF00FF) | (g & 0xFF00);
 }
+static inline uint32_t put(uint32_t under, uint32_t c, uint32_t a) /* mix, and on a layer how solid the dot is afterwards */
+{
+    if (!layer) return mix(under, c, a);
+    const uint32_t had = under >> 24, now = a + had * (256 - a) / 256;
+    return (now > 255 ? 255 : now) << 24 | (had ? mix(under, c, a * 256 / now) : c & 0xFFFFFF);
+}
 void d2_clear(uint32_t c) { for (int i = 0; i < tw * th; i++) to[i] = c; }
 void d2_rect(int x, int y, int w, int h, uint32_t c)
 {
     const uint32_t a = c >> 24;
+    if (layer && a == 0) c |= 0xFF000000u;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > tw) w = tw - x;
@@ -46,7 +54,7 @@ void d2_rect(int x, int y, int w, int h, uint32_t c)
     for (int j = 0; j < h; j++) {
         uint32_t *p = to + (y + j) * tw + x;
         if (a == 0 || a == 255) for (int i = 0; i < w; i++) p[i] = c;
-        else for (int i = 0; i < w; i++) p[i] = mix(p[i], c, a + 1);
+        else for (int i = 0; i < w; i++) p[i] = put(p[i], c, a + 1);
     }
 }
 void d2_part(const d2_image *im, int sx, int sy, int w, int h, int x, int y, int flags)
@@ -63,7 +71,7 @@ void d2_part(const d2_image *im, int sx, int sy, int w, int h, int x, int y, int
         const int step = flags & D2_FLIP_X ? -1 : 1;
         for (int i = x0; i < x1; i++, in += step, p++) {
             const uint32_t c = *in, a = c >> 24;
-            if (a == 255) *p = c; else if (a) *p = mix(*p, c, a + 1);
+            if (a == 255) *p = c; else if (a) *p = put(*p, c, a + 1);
         }
     }
 }

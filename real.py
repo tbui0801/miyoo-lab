@@ -368,6 +368,10 @@ def report(st, sections, shots, got, may_quit, seconds, spots='', app=None):
         problems.append('pictures not taken: ' + ', '.join(missing))
     names, speed, work, at = ['(start)'] + sections, {}, {}, places(spots, app)
     flips = st['saw_pictures']
+    ran = sum(s.get('cpu_ms', 0) for s in st['sections'])
+    mhz = sum(s.get('cycles', 0) for s in st['sections']) / ran / 1000 if ran > 500 else 0
+    if mhz > 1260:
+        notes.append('the processor ran at about %d MHz, not the usual 1200: the port raises it. Give --speed runs --mhz %d' % ((round(mhz / 50) * 50,) * 2))
     if not flips:
         notes.append('it does not turn screen pages: its pictures a second are how often a few dots of the screen changed, so a still picture is not counted')
     for s in st['sections']:

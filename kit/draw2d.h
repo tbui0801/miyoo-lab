@@ -8,6 +8,8 @@ enum { D2_FLIP_X = 1, D2_FLIP_Y = 2 };
 
 /* Where the drawing goes. Call it once after mi_start: d2_target(mi_pixels(), 320, 240) */
 void d2_target(uint32_t *px, int w, int h);
+/* The same for a picture that lies over another and keeps its see-through dots, as mi_sharp() gives. */
+void d2_layer(uint32_t *px, int w, int h);
 /* A .tga picture (tools/png2tga.py makes them from .png). px is NULL if it cannot be read. */
 d2_image d2_load(const char *path);
 void d2_clear(uint32_t color);

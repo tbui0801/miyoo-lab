@@ -108,7 +108,8 @@ cp -R starters/game3d MyGame
 ```
 
 - [The kit](kit/README.md): screen, buttons, sound, saves, 2D and 3D
-- [The porting guide](docs/PORTING.md): which engine to use, what the Miyoo can do, and the traps
+- [The porting guide](docs/PORTING.md): which engine to use, what the Miyoo can do, tricks from real ports (sharp text,
+  a faster clock, saving memory), and the traps
 
 **Works with:** Mini, Mini V4, Mini Plus and Mini Flip.
 

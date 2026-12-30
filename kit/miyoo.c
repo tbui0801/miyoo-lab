@@ -1,6 +1,7 @@
 /* miyoo.c: see miyoo.h. What the numbers in here rest on was measured on a real Mini Plus (docs/PORTING.md). */
 #define _GNU_SOURCE
 #include "miyoo.h"
+#include "miyoo_clock.h"
 #include <arm_neon.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -25,7 +26,9 @@
 uint32_t mi_held, mi_pressed, mi_released;
 float mi_busy;
 static int pw, ph;               /* the game's picture */
-static uint32_t *pixels;
+static uint32_t *pixels, *sharp; /* sharp: pw * 2 x ph * 2 dots over it */
+static uint8_t *sharp_rows;       /* which of its rows are to be shown */
+static int boosted;
 static int fb = -1, pad = -1, page, turned = 1, ox, oy, sw, sh; /* sw x sh dots of the screen at ox, oy */
 static uint8_t *screen;
 static struct fb_var_screeninfo vi;
@@ -86,9 +89,21 @@ void mi_both_cores(void (*job)(int, void *), int parts, void *data)
 #define SLICES 8
 /* The panel is mounted upside down, so the picture goes on it backwards. Never read the screen's memory: that is 18 times
  * slower than writing it. So a row is made in ordinary memory first and copied over once, in order. */
+static void lay_over(uint32_t *row, const uint32_t *over) /* one row of the sharp picture onto one that is ready for the screen */
+{
+    for (int x = 0; x < sw; x++) {
+        const uint32_t c = over[sw == pw * 2 ? x : x * pw * 2 / sw], a = (c >> 24) + (c >> 31);
+        uint32_t *to = row + (turned ? sw - 1 - x : x);
+        if (a == 256) *to = c;
+        else if (a) {
+            const uint32_t rb = ((c & 0xFF00FF) * a + (*to & 0xFF00FF) * (256 - a)) >> 8, g = ((c & 0xFF00) * a + (*to & 0xFF00) * (256 - a)) >> 8;
+            *to = 0xFF000000u | (rb & 0xFF00FF) | (g & 0xFF00);
+        }
+    }
+}
 static void show_slice(int n, void *unused)
 {
-    uint32_t row[1024];
+    uint32_t row[1024], both[1024];
     int made = -1;
     (void)unused;
     for (int y = sh * n / SLICES; y < sh * (n + 1) / SLICES; y++) {
@@ -109,7 +124,14 @@ static void show_slice(int n, void *unused)
             } else if (turned) for (int x = 0; x < sw; x++) row[sw - 1 - x] = in[from_x[x]] | 0xFF000000u;
             else for (int x = 0; x < sw; x++) row[x] = in[from_x[x]] | 0xFF000000u;
         }
-        memcpy(screen + (size_t)(page * (int)vi.yres + line) * fi.line_length + left * 4, row, (size_t)sw * 4);
+        const uint32_t *ready = row;
+        const int fine = y * ph * 2 / sh;
+        if (sharp && sharp_rows[fine]) {
+            memcpy(both, row, (size_t)sw * 4);
+            lay_over(both, sharp + (size_t)fine * pw * 2);
+            ready = both;
+        }
+        memcpy(screen + (size_t)(page * (int)vi.yres + line) * fi.line_length + left * 4, ready, (size_t)sw * 4);
     }
 }
 static void wait_until(double t)
@@ -150,6 +172,8 @@ static void on_crash(int s, siginfo_t *info, void *context)
     fprintf(stderr, "CRASH: signal %d at address %p. For addr2line: %lx, called from %lx\n", s, info->si_addr,
             m->arm_pc - (unsigned long)&__executable_start, m->arm_lr - (unsigned long)&__executable_start);
     fflush(NULL);
+    signal(SIGALRM, SIG_DFL); alarm(1); /* should putting the clock back hang */
+    miyoo_clock_restore();
     _exit(128 + s);
 }
 int mi_start(int w, int h)
@@ -186,6 +210,21 @@ int mi_start(int w, int h)
     return 1;
 }
 uint32_t *mi_pixels(void) { return pixels; }
+uint32_t *mi_sharp(int from, int to)
+{
+    if (pw > 320 || ph > 240) return NULL;
+    if (!sharp) {
+        sharp = malloc((size_t)pw * ph * 16);
+        sharp_rows = calloc((size_t)ph * 2, 1);
+        if (!sharp || !sharp_rows) { mi_log("no memory for the sharp picture"); fflush(NULL); abort(); }
+    }
+    for (int y = from < 0 ? 0 : from; y < to && y < ph * 2; y++) if (!sharp_rows[y]) {
+        memset(sharp + (size_t)y * pw * 2, 0, (size_t)pw * 8);
+        sharp_rows[y] = 1;
+    }
+    return sharp;
+}
+int mi_boost(int mhz) { const int now = miyoo_clock_boost_to(mhz > 0 ? mhz : -1); boosted = now > 0; return now; }
 int mi_frame(int fps)
 {
     static double busy, worst, since;
@@ -193,6 +232,7 @@ int mi_frame(int fps)
     const double period = PERIOD * (fps >= 45 ? 1 : fps >= 25 ? 2 : fps >= 18 ? 3 : 4);
     double t;
     mi_both_cores(show_slice, SLICES, NULL);
+    if (sharp) memset(sharp_rows, 0, (size_t)ph * 2);
     t = mi_ms();
     mi_busy = (float)(t - shown);
     busy += mi_busy; if (mi_busy > worst) worst = mi_busy;
@@ -202,8 +242,8 @@ int mi_frame(int fps)
     page ^= 1;
     wait_until(shown + period - 1);  /* where it does not */
     t = mi_ms();
-    if (t - shown > 1000) { /* it slept, and Onion may have left the processor slow */
-        FILE *g = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "w");
+    if (t - shown > 1000) { /* it slept, and Onion may have left the processor slow (after mi_boost miyoo_clock.c sees to that) */
+        FILE *g = boosted ? NULL : fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "w");
         if (g) { fputs("performance", g); fclose(g); }
         menu_since = 0;
     }
@@ -225,6 +265,7 @@ void mi_stop(void)
         vi.yoffset = 0;
         ioctl(fb, FBIOPAN_DISPLAY, &vi);
     }
+    miyoo_clock_restore();
     mi_log("quit");
     fflush(NULL);
     _exit(0); /* without the C library's clean-up, which can wait forever for the sound thread */

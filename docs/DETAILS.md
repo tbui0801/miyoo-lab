@@ -89,7 +89,8 @@ about 10.5 a second walking, and 12.4 to 13.4 on the Miyoo.
   Miyoo. The lab finds the pace itself; `--slow N` sets it.
 - **`tight`** means that the work takes more than 85% of the time each picture has. A real one is late now and then: a part of Sonic
   Adventure 2 showed a steady 30 a second here and 22 to 26 on the Miyoo.
-- `--mhz 1800` is for a port that raises the processor's clock. The lab does not see that by itself.
+- `--mhz 1800` is for a port that [raises the processor's clock](PORTING.md#a-faster-processor). The lab does not see that by itself;
+  `real run` does, and says so.
 - `--env LAB_PLACES=N` writes what each piece of the port's code cost, after section N of the script, to `places` beside the report,
   and to `maps` where its libraries were.
 - Left out: reading the card (**loading is guessed far too short**), most of the system's own work, both cores writing to memory
